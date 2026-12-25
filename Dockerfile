@@ -1,7 +1,7 @@
 # ==============================================================================
 # OpenPLC-AI-Studio Multi-Stage Dockerfile (Full-Stack Single-Port Container)
 # Stage 1: Build Vue 3 Industrial SaaS Frontend
-# Stage 2: Lightweight Python 3.11 FastAPI + SQLite WAL Runtime
+# Stage 2: Lightweight Non-Root Python 3.11 FastAPI + SQLite WAL Runtime
 # ==============================================================================
 FROM node:20-alpine AS frontend-builder
 WORKDIR /build/frontend
@@ -24,7 +24,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY backend/ ./
 COPY --from=frontend-builder /build/frontend/dist /app/frontend/dist
 
-RUN mkdir -p /app/backend/data/files /app/backend/data/releases
+RUN addgroup --system appgroup \
+    && adduser --system --ingroup appgroup --home /app appuser \
+    && mkdir -p /app/backend/data/files /app/backend/data/releases \
+    && chown -R appuser:appgroup /app
+
+USER appuser
 EXPOSE 8000
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \

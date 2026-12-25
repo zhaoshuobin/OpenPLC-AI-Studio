@@ -19,6 +19,8 @@ jobs:
           cache-dependency-path: backend/requirements-dev.txt
       - name: Install backend dependencies
         run: pip install -r backend/requirements-dev.txt
+      - name: Run ruff static check
+        run: ruff check --select E9,F63,F7,F82,F401 backend/app scripts
       - name: Run pytest suite
         run: pytest -v
 

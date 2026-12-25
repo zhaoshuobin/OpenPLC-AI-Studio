@@ -1,11 +1,13 @@
+import asyncio
 import hashlib
 import hmac
 import ipaddress
 import json
 import os
 import socket
+import threading
 import time
-from collections import defaultdict, deque
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Deque, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -22,32 +24,78 @@ from app.models import AuditLog, Project, ProjectMember, User
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
-_rate_buckets: Dict[Tuple[str, str], Deque[float]] = defaultdict(deque)
+_rate_lock = threading.Lock()
+_rate_buckets: Dict[Tuple[str, str], Deque[float]] = {}
 
 
 def reset_rate_limiter():
-    _rate_buckets.clear()
+    with _rate_lock:
+        _rate_buckets.clear()
+
+
+def _prune_expired_unlocked(now: float) -> int:
+    """Remove expired timestamps and evict empty buckets (caller MUST hold _rate_lock)."""
+    cutoff = now - 60.0
+    evicted = 0
+    for k in list(_rate_buckets.keys()):
+        q = _rate_buckets[k]
+        while q and q[0] < cutoff:
+            q.popleft()
+        if not q:
+            del _rate_buckets[k]
+            evicted += 1
+    return evicted
+
+
+def prune_expired_rate_buckets(now: Optional[float] = None) -> int:
+    ts = time.monotonic() if now is None else now
+    with _rate_lock:
+        return _prune_expired_unlocked(ts)
+
+
+def _extract_client_ip(request: Request) -> str:
+    if config.TRUST_PROXY_HEADERS:
+        xff = (request.headers.get("X-Forwarded-For") or "").strip()
+        if xff:
+            first_ip = xff.split(",")[0].strip()
+            if first_ip:
+                return first_ip
+    return request.client.host if request.client else "unknown"
 
 
 def enforce_rate_limit(request: Request, bucket: str = "default", limit_per_min: Optional[int] = None):
     limit = config.PUBLIC_DEMO_RATE_LIMIT if limit_per_min is None else limit_per_min
     if limit <= 0:
         return
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = _extract_client_ip(request)
     key = (client_ip, bucket)
     now = time.monotonic()
-    q = _rate_buckets[key]
     cutoff = now - 60.0
-    while q and q[0] < cutoff:
-        q.popleft()
-    if len(q) >= limit:
-        raise AppError(
-            429,
-            "RATE_LIMITED",
-            f"请求过于频繁，请稍后重试（每分钟限流 {limit} 次）",
-            details={"bucket": bucket, "limit_per_min": limit},
-        )
-    q.append(now)
+
+    with _rate_lock:
+        if len(_rate_buckets) >= config.RATE_LIMIT_MAX_BUCKETS:
+            _prune_expired_unlocked(now)
+
+        q = _rate_buckets.get(key)
+        if q is not None:
+            while q and q[0] < cutoff:
+                q.popleft()
+            if not q:
+                del _rate_buckets[key]
+                q = None
+
+        if q is not None and len(q) >= limit:
+            raise AppError(
+                429,
+                "RATE_LIMITED",
+                f"请求过于频繁，请稍后重试（每分钟限流 {limit} 次）",
+                details={"bucket": bucket, "limit_per_min": limit},
+            )
+
+        if q is None:
+            q = deque()
+            _rate_buckets[key] = q
+        q.append(now)
 
 
 def hash_password(password: str) -> str:
@@ -294,7 +342,7 @@ def validate_safe_external_url(url: str) -> str:
 
 
 def extract_byok_config(request: Request) -> Dict[str, str]:
-    """Read ephemeral BYOK overrides.
+    """Read ephemeral BYOK overrides synchronously (compatibility helper).
 
     SECURITY: Never allow X-LLM-Base-URL without X-LLM-API-Key (prevents exfiltrating server LLM_API_KEY).
     """
@@ -310,6 +358,28 @@ def extract_byok_config(request: Request) -> Dict[str, str]:
         )
     if base_url:
         base_url = validate_safe_external_url(base_url)
+
+    return {
+        "api_key": api_key,
+        "base_url": base_url,
+        "model": model,
+    }
+
+
+async def extract_byok_config_async(request: Request) -> Dict[str, str]:
+    """Async BYOK extractor offloading blocking DNS SSRF checks to a worker thread."""
+    api_key = (request.headers.get("X-LLM-API-Key") or "").strip()
+    base_url = (request.headers.get("X-LLM-Base-URL") or "").strip().rstrip("/")
+    model = (request.headers.get("X-LLM-Model") or "").strip()
+
+    if base_url and not api_key:
+        raise AppError(
+            400,
+            "INVALID_BYOK_CONFIG",
+            "安全拦截：仅在同时提供自定义 X-LLM-API-Key 时才允许覆盖 X-LLM-Base-URL（严禁向外部地址转发服务端密钥）",
+        )
+    if base_url:
+        base_url = await asyncio.to_thread(validate_safe_external_url, base_url)
 
     return {
         "api_key": api_key,

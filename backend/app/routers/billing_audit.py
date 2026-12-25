@@ -26,7 +26,12 @@ def list_billing_calls(
         q = q.filter(LlmCall.user_id == user.id)
     rows = q.order_by(LlmCall.id.desc()).limit(200).all()
 
-    user_map = {u.id: u.username for u in db.query(User).all()}
+    user_ids = {r.user_id for r in rows if r.user_id is not None}
+    user_map = (
+        dict(db.query(User.id, User.username).filter(User.id.in_(user_ids)).all())
+        if user_ids
+        else {}
+    )
     return {
         "scope": "global" if user.role == "B" else "self",
         "project_id": pid,

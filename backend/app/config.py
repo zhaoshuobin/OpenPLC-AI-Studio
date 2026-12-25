@@ -67,6 +67,8 @@ CORS_ALLOW_ORIGINS = [o.strip() for o in _raw_origins.split(",") if o.strip() an
 
 PUBLIC_DEMO_RATE_LIMIT = int(os.getenv("PUBLIC_DEMO_RATE_LIMIT", "60"))
 AUTH_LOGIN_RATE_LIMIT = int(os.getenv("AUTH_LOGIN_RATE_LIMIT", "15"))
+TRUST_PROXY_HEADERS = os.getenv("TRUST_PROXY_HEADERS", "false").strip().lower() in ("1", "true", "yes")
+RATE_LIMIT_MAX_BUCKETS = 2048
 
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data"))).resolve()
 DB_PATH = DATA_DIR / "openplc.db"

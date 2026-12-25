@@ -21,6 +21,7 @@ def _create_sqlite_engine(db_path: Path):
         cursor.execute("PRAGMA journal_mode=WAL;")
         cursor.execute("PRAGMA synchronous=NORMAL;")
         cursor.execute("PRAGMA foreign_keys=ON;")
+        cursor.execute("PRAGMA busy_timeout=5000;")
         cursor.close()
 
     return eng

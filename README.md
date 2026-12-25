@@ -22,6 +22,10 @@
   - SQLite WAL 持久化分块索引，内置 **256 维本地稠密向量 + BM25 + RRF 融合检索**，严格执行检索前置权限过滤与固定前缀摘要防拼凑机制。
 - **多轮上下文 AI 助手 & BYOK 零留痕模式**
   - 默认内置离线 Mock LLM（零配置可完整体验全流程）；支持在前端填写 **BYOK（Bring Your Own Key）** 临时 API Key 体验任意 OpenAI 兼容真实大模型，密钥仅存在于浏览器响应式内存与当次请求头，**绝不写入 `localStorage`、数据库或任何日志**，并内置 SSRF 与服务端密钥防窃取保护。
+- **生产级安全与容器加固**
+  - 双通道鉴权（`HttpOnly + SameSite=Strict` Cookie / Bearer JWT）+ `token_version` 登出/改密（`POST /api/auth/change-password`）立即吊销；
+  - 线程安全可回收内存限流器（支持 `TRUST_PROXY_HEADERS` 反代开关）、安全响应头、500 脱敏日志与生产环境强 `JWT_SECRET` 启动守卫；
+  - 多阶段非 root 容器镜像（`USER appuser` + `HEALTHCHECK` + `.dockerignore` 隔离宿主机敏感产物）。
 - **工业 SaaS 风格 Web 工作台 & 微信小程序 BLE 模拟中继**
   - 深色导航 + 浅色主工作台，集成 ECharts 模型计费可视化与全局审计日志；配套零依赖微信小程序 BLE 中继端（`SimulatedBleDevice` 真实接收缓冲、逐帧 IEEE CRC-32、断线 `RESUME` 与设备侧独立 SHA-256 核验）。
 
@@ -103,16 +107,17 @@ cd frontend && npm run build
 
 ## 测试与安全验证
 
-本项目配备分层自动化测试与 GitHub Actions CI（后端红队单测、前端类型检查与构建、小程序协议单测、密钥与 Web Storage 扫描、多阶段 Docker 镜像构建验证）：
+本项目配备分层自动化测试与 GitHub Actions CI（`ruff` 静态检查、35 项后端红队单测、前端类型检查与构建、8 项小程序协议单测、密钥与 Web Storage 扫描、多阶段非 root Docker 镜像构建验证）：
 
 ```bash
-# 1. 后端功能与安全红队测试 (19 项)
+# 1. 后端静态检查 + 功能与安全红队测试 (35 项)
+ruff check --select E9,F63,F7,F82,F401 backend/app scripts
 pytest -v
 
 # 2. 前端 TypeScript 校验与生产构建
 cd frontend && npm run typecheck && npm run build && cd ..
 
-# 3. 微信小程序 BLE 中继协议零依赖单测 (6 项)
+# 3. 微信小程序 BLE 中继协议零依赖单测 (8 项)
 node miniprogram/tests/test_ble_protocol.cjs
 
 # 4. 密钥泄露与前端 Storage 禁用安全扫描
@@ -128,16 +133,17 @@ python scripts/qa_ui_playwright.py http://127.0.0.1:8000
 
 ```text
 OpenPLC-AI-Studio/
-├── .github/workflows/ci.yml      # GitHub Actions 五维 CI 流水线
-├── backend/                      # FastAPI + SQLite WAL + 混合 RAG + AST 安全沙箱 + 19 项红队单测
+├── .github/workflows/ci.yml      # GitHub Actions 五维 CI 流水线（含 ruff + Docker 构建校验）
+├── .dockerignore                 # 隔离本地密钥、虚拟环境与宿主机产物
+├── backend/                      # FastAPI + SQLite WAL + 混合 RAG + AST 安全沙箱 + 35 项红队单测
 ├── frontend/                     # Vue 3 + Tailwind CSS + Vue Flow + Mermaid + ECharts 工业工作台
-├── miniprogram/                  # 零依赖微信小程序 BLE 模拟中继终端 + Node 协议单测
+├── miniprogram/                  # 零依赖微信小程序 BLE 模拟中继终端 + 8 项 Node 协议单测
 ├── scripts/
 │   ├── check_secrets.py          # 密钥泄露 / localStorage 禁用 / AppID 静态扫描器
 │   └── qa_ui_playwright.py       # 本地/手动 Playwright 浏览器 E2E 巡检脚本
 ├── docs/ARCHITECTURE.md          # 架构、安全边界与 BLE 协议白皮书
-├── Dockerfile                    # Node 20 + Python 3.11 多阶段构建镜像
-├── docker-compose.yml            # 一键容器化编排
+├── Dockerfile                    # Node 20 + Python 3.11 非 root (appuser) 多阶段构建镜像
+├── docker-compose.yml            # 一键容器化编排（支持 APP_ENV / TRUST_PROXY_HEADERS 透传）
 └── .env.example                  # 环境变量配置模板（零密钥）
 ```
 

@@ -1,5 +1,4 @@
 import json
-import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, Request
@@ -10,7 +9,7 @@ from app import config
 from app.auth import (
     assert_project_scope,
     enforce_rate_limit,
-    extract_byok_config,
+    extract_byok_config_async,
     get_current_user,
     resolve_project_id,
     write_audit,
@@ -259,7 +258,7 @@ async def agent_chat(
 ):
     enforce_rate_limit(request, bucket="llm_chat")
     pid = resolve_project_id(db, user, request, body.project_id)
-    byok = extract_byok_config(request)
+    byok = await extract_byok_config_async(request)
 
     device = db.query(Device).filter(Device.id == body.device_id, Device.project_id == pid).first()
     board = device.board if device else None
@@ -525,7 +524,7 @@ async def generate_code(
             f"能力版本不匹配：请求 {body.capability_version} != 缓存 {cap_rec.capability_version}，请重新查询设备能力",
         )
 
-    byok = extract_byok_config(request)
+    byok = await extract_byok_config_async(request)
     frozen_pkg = json.loads(flow.frozen_package_json)
     capability = json.loads(cap_rec.payload_json)
 
@@ -739,7 +738,7 @@ async def trigger_artifact_review(
             details={"artifact_id": art.id, "review_status": art.review_status},
         )
 
-    byok = extract_byok_config(request)
+    byok = await extract_byok_config_async(request)
     fv = (
         db.query(FlowchartVersion)
         .filter(
