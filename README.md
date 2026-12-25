@@ -1,6 +1,6 @@
 # OpenPLC-AI-Studio
 
-[![CI](https://github.com/OWNER/OpenPLC-AI-Studio/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
+[![CI](https://github.com/zhaoshuobin/OpenPLC-AI-Studio/actions/workflows/ci.yml/badge.svg)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 ![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?logo=fastapi&logoColor=white)
@@ -49,7 +49,7 @@ flowchart LR
 ### 方式一：Docker Compose 一键部署（推荐）
 
 ```bash
-git clone https://github.com/OWNER/OpenPLC-AI-Studio.git
+git clone https://github.com/zhaoshuobin/OpenPLC-AI-Studio.git
 cd OpenPLC-AI-Studio
 cp .env.example .env
 docker compose up --build -d
