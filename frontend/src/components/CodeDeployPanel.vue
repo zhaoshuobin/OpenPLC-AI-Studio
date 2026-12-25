@@ -41,18 +41,32 @@
         <div class="flex items-end">
           <button
             @click="generateCode"
-            :disabled="generating || loading"
+            :disabled="generating || loading || deviceId === null"
             class="w-full py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg font-medium transition"
           >
-            {{ loading ? '加载中...' : generating ? '生成并 AST 审查中...' : '生成 MicroPython 代码' }}
+            {{ deviceId === null ? '当前项目无设备' : loading ? '加载中...' : generating ? '生成并 AST 审查中...' : '生成 MicroPython 代码' }}
           </button>
         </div>
+      </div>
+
+      <div v-if="isByokActive && byokState.model" class="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1.5 rounded-lg">
+        BYOK 内存模型覆盖已生效：<span class="font-mono font-semibold">{{ byokState.model }}</span>（调用真实模型将优先使用该配置）
       </div>
 
       <div v-if="currentFlow" class="text-xs text-slate-600 bg-slate-50 p-2.5 rounded-lg border border-slate-200 flex flex-wrap gap-4">
         <span>流程图状态：<b :class="currentFlow.status === 'confirmed' ? 'text-emerald-700' : 'text-amber-700'">{{ currentFlow.status.toUpperCase() }}</b></span>
         <span>版本：v{{ currentFlow.version }}</span>
         <span class="font-mono">snapshot_hash: {{ currentFlow.snapshot_hash || '(草稿未锁定，点击生成将触发 409 门禁拦截)' }}</span>
+      </div>
+
+      <!-- Artifact Selector (supports switching between multiple pending/approved/rejected artifacts) -->
+      <div v-if="artifacts.length" class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 text-xs">
+        <span class="font-medium text-slate-700">选择代码产物进行审查 / 打包 ({{ artifacts.length }} 份)：</span>
+        <select v-model="selectedArtifactId" class="border border-slate-300 rounded-lg px-2.5 py-1.5 font-mono text-xs min-w-[280px]">
+          <option v-for="a in artifacts" :key="a.id" :value="a.id">
+            #{{ a.id }} · Flow#{{ a.flow_id }} v{{ a.flow_version }} · {{ a.review_status }} · {{ a.provider }}/{{ a.model }}
+          </option>
+        </select>
       </div>
 
       <!-- Artifact Selector & Multi-file Code + AI Review Panel -->
@@ -247,10 +261,11 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { apiFetch } from '../api'
+import { byokState, isByokActive } from '../stores/byok'
 
-const props = defineProps<{ user: any; projectId: number; deviceId: number; initialFlowId?: number }>()
+const props = defineProps<{ user: any; projectId: number; deviceId: number | null; initialFlowId?: number }>()
 
 const notice = ref('')
 const noticeType = ref<'ok' | 'error'>('ok')
@@ -263,7 +278,8 @@ const loading = ref(true)
 const generating = ref(false)
 const reviewing = ref(false)
 const codeTab = ref<'main.py' | 'config.json' | 'io_binding.json' | 'notes'>('main.py')
-const activeArtifact = ref<any>(null)
+const artifacts = ref<any[]>([])
+const selectedArtifactId = ref<number | null>(null)
 const reviewComment = ref('')
 const releases = ref<any[]>([])
 const selectedReleaseId = ref<number | null>(null)
@@ -271,6 +287,7 @@ const simResult = ref<any>(null)
 const runLogs = ref<any[]>([])
 
 const currentFlow = computed(() => flows.value.find((f) => f.id === selectedFlowId.value))
+const activeArtifact = computed(() => artifacts.value.find((a) => a.id === selectedArtifactId.value) || null)
 const activeRelease = computed(() => releases.value.find((r) => r.id === selectedReleaseId.value))
 const currentModels = computed(() => providers.value.find((p) => p.provider === selectedProvider.value)?.models || [])
 
@@ -284,6 +301,28 @@ function onProviderChange() {
   if (p) selectedModel.value = p.default_model
 }
 
+function syncDefaultProvider() {
+  const realProv = providers.value.find((p) => p.type === 'openai_compatible')
+  const mockProv = providers.value.find((p) => p.type === 'mock') || providers.value[providers.value.length - 1]
+  if (realProv && (isByokActive.value || realProv.configured)) {
+    selectedProvider.value = realProv.provider
+  } else if (mockProv) {
+    selectedProvider.value = mockProv.provider
+  }
+  onProviderChange()
+}
+
+watch(isByokActive, () => {
+  if (providers.value.length) syncDefaultProvider()
+})
+
+function upsertArtifact(art: any) {
+  const idx = artifacts.value.findIndex((a) => a.id === art.id)
+  if (idx >= 0) artifacts.value[idx] = art
+  else artifacts.value.unshift(art)
+  selectedArtifactId.value = art.id
+}
+
 async function loadData() {
   loading.value = true
   try {
@@ -292,7 +331,7 @@ async function loadData() {
       apiFetch('/api/llm/providers'),
       apiFetch(`/api/code/artifacts?project_id=${props.projectId}`),
       apiFetch(`/api/releases?project_id=${props.projectId}`),
-      apiFetch(`/api/run-logs?device_id=${props.deviceId}`).catch(() => ({ items: [] })),
+      props.deviceId !== null ? apiFetch(`/api/run-logs?device_id=${props.deviceId}`).catch(() => ({ items: [] })) : Promise.resolve({ items: [] }),
     ])
     flows.value = fRes.items || []
     if (props.initialFlowId) selectedFlowId.value = props.initialFlowId
@@ -300,10 +339,12 @@ async function loadData() {
 
     providers.value = pRes.items || []
     if (providers.value.length && !selectedProvider.value) {
-      selectedProvider.value = providers.value[providers.value.length - 1].provider
-      onProviderChange()
+      syncDefaultProvider()
     }
-    if (aRes.items?.length && !activeArtifact.value) activeArtifact.value = aRes.items[0]
+    artifacts.value = aRes.items || []
+    if (artifacts.value.length && !selectedArtifactId.value) {
+      selectedArtifactId.value = artifacts.value[0].id
+    }
     releases.value = rRes.items || []
     if (releases.value.length && !selectedReleaseId.value) selectedReleaseId.value = releases.value[0].id
     runLogs.value = lRes.items || []
@@ -313,12 +354,17 @@ async function loadData() {
 }
 
 async function generateCode() {
+  if (props.deviceId === null) {
+    showMsg('当前项目暂无设备，请先在管理员页面注册设备', 'error')
+    return
+  }
   if (!currentFlow.value) {
     showMsg('请先在「问卷与流程图」页面创建流程图', 'error')
     return
   }
   generating.value = true
   try {
+    const effectiveModel = (isByokActive.value && byokState.model.trim()) || selectedModel.value
     const res = await apiFetch('/api/code/generate', {
       method: 'POST',
       attachByok: true,
@@ -328,10 +374,10 @@ async function generateCode() {
         snapshot_hash: currentFlow.value.snapshot_hash || 'UNCONFIRMED_DRAFT',
         device_id: props.deviceId,
         provider: selectedProvider.value,
-        model: selectedModel.value,
+        model: effectiveModel,
       }),
     })
-    activeArtifact.value = res
+    upsertArtifact(res)
     showMsg(`代码生成并 AST 沙箱校验通过！Artifact #${res.id} 当前处于 pending_review，请完成审查确认后打包。`)
   } catch (e: any) {
     showMsg(`HTTP ${e.status} (${e.code})：${e.message}\n[Request-ID: ${e.requestId}]`, 'error')
@@ -344,12 +390,13 @@ async function rerunReview() {
   if (!activeArtifact.value) return
   reviewing.value = true
   try {
+    const effectiveModel = (isByokActive.value && byokState.model.trim()) || selectedModel.value
     const res = await apiFetch(`/api/code/artifacts/${activeArtifact.value.id}/review`, {
       method: 'POST',
       attachByok: true,
-      body: JSON.stringify({ provider: selectedProvider.value, model: selectedModel.value }),
+      body: JSON.stringify({ provider: selectedProvider.value, model: effectiveModel }),
     })
-    activeArtifact.value = res
+    upsertArtifact(res)
     showMsg(`AI 安全评审已更新：综合得分 ${res.ai_review_report?.overall_score}/100`)
   } catch (e: any) {
     showMsg(`重新评审失败 (${e.status}): ${e.message}`, 'error')
@@ -365,7 +412,7 @@ async function approveArtifact() {
       method: 'POST',
       body: JSON.stringify({ comment: reviewComment.value || '审查通过' }),
     })
-    activeArtifact.value = res
+    upsertArtifact(res)
     reviewComment.value = ''
     showMsg(`代码产物 #${res.id} 已审查批准，现可构建不可变 6 件套发布包！`)
   } catch (e: any) {
@@ -380,7 +427,7 @@ async function rejectArtifact() {
       method: 'POST',
       body: JSON.stringify({ comment: reviewComment.value || '人工审查未通过' }),
     })
-    activeArtifact.value = res
+    upsertArtifact(res)
     reviewComment.value = ''
     showMsg(`代码产物 #${res.id} 已驳回（终态不可打包）`, 'error')
   } catch (e: any) {
@@ -404,7 +451,7 @@ async function createRelease() {
 }
 
 async function simulateDeploy(interrupt: boolean) {
-  if (!selectedReleaseId.value) return
+  if (!selectedReleaseId.value || props.deviceId === null) return
   try {
     const res = await apiFetch('/api/device/simulate', {
       method: 'POST',
@@ -442,6 +489,7 @@ async function downloadPkgZip() {
 }
 
 async function runAction(action: string) {
+  if (props.deviceId === null) return
   try {
     const res = await apiFetch('/api/runtime-actions', {
       method: 'POST',

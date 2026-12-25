@@ -81,7 +81,7 @@
         </div>
         <div class="text-xs">
           <label class="block text-slate-500 mb-1">上传文件（或直接在下方填写文本）</label>
-          <input type="file" accept=".md,.txt,.json" @change="onFileChange" class="w-full text-xs text-slate-600" />
+          <input ref="fileInputEl" type="file" accept=".md,.txt,.json" @change="onFileChange" class="w-full text-xs text-slate-600" />
         </div>
         <div class="text-xs">
           <label class="block text-slate-500 mb-1">文档正文</label>
@@ -266,6 +266,7 @@ const notice = ref('')
 const noticeType = ref<'ok' | 'error'>('ok')
 const uploading = ref(false)
 const selectedFile = ref<File | null>(null)
+const fileInputEl = ref<HTMLInputElement | null>(null)
 const versionModal = ref<any>(null)
 const editModal = ref<any>(null)
 
@@ -320,6 +321,7 @@ async function uploadDoc() {
     uploadForm.value.title = ''
     uploadForm.value.content = ''
     selectedFile.value = null
+    if (fileInputEl.value) fileInputEl.value.value = ''
     await loadDocs()
   } catch (e: any) {
     showMsg(`上传失败 (${e.status}): ${e.message}`, 'error')

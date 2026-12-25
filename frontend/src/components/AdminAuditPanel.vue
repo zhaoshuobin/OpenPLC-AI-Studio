@@ -63,7 +63,13 @@
         <div class="flex flex-wrap gap-2 text-xs">
           <input v-model="newDevUid" class="border border-slate-300 rounded-lg px-2.5 py-1.5 font-mono" placeholder="设备 UID (如 ESP32-PLC-002)" />
           <button @click="registerDevice" class="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg font-medium">+ 注册设备</button>
-          <button @click="reportMockCapability" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium">上报模拟能力快照</button>
+          <button
+            @click="reportMockCapability"
+            :disabled="deviceId === null"
+            class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg font-medium"
+          >
+            {{ deviceId === null ? '请先注册设备' : '上报模拟能力快照' }}
+          </button>
         </div>
       </div>
       <pre v-if="capability" class="p-3.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] font-mono overflow-auto max-h-52">{{ JSON.stringify(capability, null, 2) }}</pre>
@@ -108,7 +114,7 @@
 import { ref, onMounted } from 'vue'
 import { apiFetch } from '../api'
 
-const props = defineProps<{ projectId: number; deviceId: number }>()
+const props = defineProps<{ projectId: number; deviceId: number | null }>()
 const emit = defineEmits<{ (e: 'devices-changed'): void }>()
 
 const notice = ref('')
@@ -129,7 +135,7 @@ async function loadAll() {
     const [uRes, aRes, cRes] = await Promise.all([
       apiFetch('/api/users'),
       apiFetch('/api/audit-logs?limit=100'),
-      apiFetch(`/api/devices/${props.deviceId}/capabilities`).catch(() => null),
+      props.deviceId !== null ? apiFetch(`/api/devices/${props.deviceId}/capabilities`).catch(() => null) : Promise.resolve(null),
     ])
     users.value = uRes.items || []
     auditLogs.value = aRes.items || []
@@ -210,6 +216,10 @@ async function registerDevice() {
 }
 
 async function reportMockCapability() {
+  if (props.deviceId === null) {
+    showMsg('当前项目尚无设备，请先注册设备', 'error')
+    return
+  }
   try {
     const res = await apiFetch(`/api/devices/${props.deviceId}/capabilities`, {
       method: 'POST',

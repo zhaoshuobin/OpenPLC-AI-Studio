@@ -85,7 +85,7 @@
             </button>
           </div>
 
-          <div class="pt-4 border-t border-slate-100 space-y-2">
+          <div v-if="showDemoAccounts" class="pt-4 border-t border-slate-100 space-y-2">
             <div class="text-xs text-slate-400">快速填充演示账号：</div>
             <div class="grid grid-cols-2 gap-2 text-xs">
               <button
@@ -306,11 +306,13 @@ const loginForm = ref({ username: '', password: '' })
 const loginErr = ref('')
 const loggingIn = ref(false)
 
+const showDemoAccounts = import.meta.env.VITE_SHOW_DEMO_ACCOUNTS !== 'false'
+
 const activeTab = ref('flow')
 const projects = ref<any[]>([])
 const selectedProjectId = ref<number>(1)
 const devices = ref<any[]>([])
-const selectedDeviceId = ref<number>(1)
+const selectedDeviceId = ref<number | null>(null)
 const jumpFlowId = ref<number | undefined>(undefined)
 
 const showNewProj = ref(false)
@@ -318,7 +320,7 @@ const newProjName = ref('')
 const byokModalOpen = ref(false)
 
 const projectId = computed(() => selectedProjectId.value || 1)
-const deviceId = computed(() => selectedDeviceId.value || devices.value[0]?.id || 1)
+const deviceId = computed<number | null>(() => selectedDeviceId.value ?? devices.value[0]?.id ?? null)
 
 const navGroups = computed(() => {
   const groups = [
@@ -364,7 +366,7 @@ function fillAccount(u: string, p: string) {
 async function loadProjectDevices() {
   const dRes = await apiFetch(`/api/devices?project_id=${selectedProjectId.value}`)
   devices.value = dRes.items || []
-  selectedDeviceId.value = devices.value[0]?.id || 1
+  selectedDeviceId.value = devices.value.length ? devices.value[0].id : null
 }
 
 async function bootstrapContext() {

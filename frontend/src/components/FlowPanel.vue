@@ -49,8 +49,12 @@
         </div>
         <div class="flex flex-wrap items-center gap-2.5 pt-1">
           <input v-model="newFlowName" class="border border-slate-300 rounded-lg px-3 py-2 text-xs w-64" placeholder="输入流程图名称" />
-          <button @click="submitAndGenerateFlow" class="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-xs rounded-lg font-medium">
-            提交问卷并动态生成流程图草案
+          <button
+            @click="submitAndGenerateFlow"
+            :disabled="deviceId === null"
+            class="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs rounded-lg font-medium"
+          >
+            {{ deviceId === null ? '当前项目无设备（请先注册设备）' : '提交问卷并动态生成流程图草案' }}
           </button>
         </div>
       </div>
@@ -167,6 +171,7 @@
               :multi-selection-key-code="'Shift'"
               @node-click="onNodeClick"
               @node-drag-stop="onNodeDragStop"
+              @nodes-change="onNodesChange"
               @edge-click="onEdgeClick"
               @connect="onConnect"
               fit-view-on-init
@@ -274,16 +279,18 @@
 
 <script setup lang="ts">
 import { ref, computed, nextTick, onMounted } from 'vue'
-import { VueFlow } from '@vue-flow/core'
+import { VueFlow, useVueFlow } from '@vue-flow/core'
 import { Background } from '@vue-flow/background'
 import { Controls } from '@vue-flow/controls'
 import mermaid from 'mermaid'
 import { apiFetch } from '../api'
 
-mermaid.initialize({ startOnLoad: false, theme: 'default' })
+mermaid.initialize({ startOnLoad: false, theme: 'default', securityLevel: 'strict' })
 
-const props = defineProps<{ user: any; projectId: number; deviceId: number }>()
+const props = defineProps<{ user: any; projectId: number; deviceId: number | null }>()
 defineEmits<{ (e: 'go-code', flow: any): void }>()
+
+const { getSelectedNodes } = useVueFlow()
 
 const notice = ref('')
 const noticeType = ref<'ok' | 'error'>('ok')
@@ -402,6 +409,10 @@ async function uploadTemplate() {
 
 async function submitAndGenerateFlow() {
   if (!selectedTplId.value) return
+  if (props.deviceId === null) {
+    showMsg('当前项目尚未注册设备，请先在管理员页面注册设备后再生成流程图', 'error')
+    return
+  }
   try {
     const ans = await apiFetch(`/api/questionnaires/${selectedTplId.value}/answers`, {
       method: 'POST',
@@ -456,6 +467,15 @@ async function loadFlowDetail() {
   if (!selectedFlowId.value) return
   const f = await apiFetch(`/api/flows/${selectedFlowId.value}`)
   hydrateVueFlow(f)
+}
+
+function onNodesChange(changes: any[]) {
+  if (changes.some((c) => c.type === 'select')) {
+    nextTick(() => {
+      const selected = getSelectedNodes.value.map((n: any) => n.id)
+      selectedNodeIds.value = selected
+    })
+  }
 }
 
 function onNodeClick(evt: any) {

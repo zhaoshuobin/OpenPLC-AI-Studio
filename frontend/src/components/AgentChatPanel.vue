@@ -97,10 +97,11 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { apiFetch } from '../api'
+import { byokState, isByokActive } from '../stores/byok'
 
-const props = defineProps<{ projectId: number; deviceId: number }>()
+const props = defineProps<{ projectId: number; deviceId: number | null }>()
 
 const notice = ref('')
 const providers = ref<any[]>([])
@@ -119,12 +120,26 @@ function onProviderChange() {
   if (p) selectedModel.value = p.default_model
 }
 
+function syncDefaultProvider() {
+  const realProv = providers.value.find((p) => p.type === 'openai_compatible')
+  const mockProv = providers.value.find((p) => p.type === 'mock') || providers.value[providers.value.length - 1]
+  if (realProv && (isByokActive.value || realProv.configured)) {
+    selectedProvider.value = realProv.provider
+  } else if (mockProv) {
+    selectedProvider.value = mockProv.provider
+  }
+  onProviderChange()
+}
+
+watch(isByokActive, () => {
+  if (providers.value.length) syncDefaultProvider()
+})
+
 async function loadProviders() {
   const res = await apiFetch('/api/llm/providers')
   providers.value = res.items || []
   if (providers.value.length && !selectedProvider.value) {
-    selectedProvider.value = providers.value[providers.value.length - 1].provider
-    onProviderChange()
+    syncDefaultProvider()
   }
 }
 
@@ -145,7 +160,7 @@ async function selectSession(sid: number) {
 async function createNewSession() {
   const s = await apiFetch('/api/agent/sessions', {
     method: 'POST',
-    body: JSON.stringify({ project_id: props.projectId, device_id: props.deviceId, title: '新工程对话' }),
+    body: JSON.stringify({ project_id: props.projectId, device_id: props.deviceId ?? 0, title: '新工程对话' }),
   })
   await loadSessions()
   await selectSession(s.id)
@@ -168,16 +183,17 @@ async function sendChat() {
   messages.value.push({ role: 'user', content: text })
   sending.value = true
   try {
+    const effectiveModel = (isByokActive.value && byokState.model.trim()) || selectedModel.value
     const res = await apiFetch('/api/agent/chat', {
       method: 'POST',
       attachByok: true,
       body: JSON.stringify({
         project_id: props.projectId,
-        device_id: props.deviceId,
+        device_id: props.deviceId ?? 0,
         session_id: activeSessionId.value,
         message: text,
         provider: selectedProvider.value,
-        model: selectedModel.value,
+        model: effectiveModel,
       }),
     })
     activeSessionId.value = res.session_id
