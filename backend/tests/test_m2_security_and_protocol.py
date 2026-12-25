@@ -98,10 +98,18 @@ def test_dual_auth_cookie_httponly_and_no_query_token(client: TestClient):
     lo = client.post("/api/auth/logout")
     assert lo.status_code == 200
     assert client.get("/api/me").status_code == 401
+    # B1-04: Previously issued JWT is revoked on logout
+    assert client.get("/api/me", headers={"Authorization": f"Bearer {token}"}).status_code == 401
 
-    assert client.get(f"/api/me?token={token}").status_code == 401
+    # Fresh login works via Bearer without Cookie, and ?token= query param remains forbidden
+    r2 = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+    assert r2.status_code == 200
+    fresh_token = r2.json()["access_token"]
+    client.cookies.clear()
 
-    me_bearer = client.get("/api/me", headers={"Authorization": f"Bearer {token}"})
+    assert client.get(f"/api/me?token={fresh_token}").status_code == 401
+
+    me_bearer = client.get("/api/me", headers={"Authorization": f"Bearer {fresh_token}"})
     assert me_bearer.status_code == 200
     assert me_bearer.json()["role"] == "B"
 

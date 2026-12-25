@@ -28,6 +28,7 @@ class User(Base):
     can_download = Column(Boolean, nullable=False, default=False)
     can_generate = Column(Boolean, nullable=False, default=True)
     active = Column(Boolean, nullable=False, default=True)
+    token_version = Column(Integer, nullable=False, default=1)
     quota_usd = Column(Float, nullable=False, default=1.0)
     created_at = Column(DateTime(timezone=True), default=utcnow)
 

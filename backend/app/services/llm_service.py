@@ -61,7 +61,29 @@ FORBIDDEN_ATTR_NAMES: Set[str] = {
     "__class__",
     "__bases__",
     "__mro__",
+    # Frame / traceback / generator / coroutine reflection attributes
+    "tb_frame",
+    "tb_next",
+    "gi_frame",
+    "gi_code",
+    "cr_frame",
+    "cr_code",
+    "ag_frame",
+    "ag_code",
+    "f_builtins",
+    "f_globals",
+    "f_locals",
+    "f_back",
+    "f_code",
+    "func_globals",
+    "func_code",
+    "func_closure",
 }
+
+ALLOWED_READ_ONLY_MODES: Set[str] = {"r", "rt", "rb"}
+PERIPH_BUS_TYPES: Set[str] = {"UART", "I2C", "SPI"}
+PERIPH_SINGLE_PIN_TYPES: Set[str] = {"ADC", "PWM"}
+PERIPH_PIN_KWARGS: Set[str] = {"tx", "rx", "scl", "sda", "sck", "mosi", "miso", "cts", "rts"}
 
 
 def list_public_providers() -> List[Dict[str, Any]]:
@@ -422,6 +444,126 @@ ALLOWED_PIN_CONSTS: Set[str] = {
 }
 
 
+def _walk_target_names(target: ast.AST, out: List[str]):
+    if isinstance(target, ast.Name):
+        out.append(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _walk_target_names(elt, out)
+    elif isinstance(target, ast.Starred):
+        _walk_target_names(target.value, out)
+
+
+def _collect_binding_counts(tree: ast.AST) -> Dict[str, int]:
+    """Count every binding/re-binding/shadowing of every identifier across the entire module."""
+    counts: Dict[str, int] = {}
+
+    def bump(name: Optional[str]):
+        if name:
+            counts[name] = counts.get(name, 0) + 1
+
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign):
+            names: List[str] = []
+            for t in n.targets:
+                _walk_target_names(t, names)
+            for name in names:
+                bump(name)
+        elif isinstance(n, ast.AnnAssign):
+            names = []
+            _walk_target_names(n.target, names)
+            for name in names:
+                bump(name)
+        elif isinstance(n, ast.AugAssign):
+            names = []
+            _walk_target_names(n.target, names)
+            for name in names:
+                bump(name)
+        elif isinstance(n, (ast.For, ast.AsyncFor)):
+            names = []
+            _walk_target_names(n.target, names)
+            for name in names:
+                bump(name)
+        elif isinstance(n, (ast.With, ast.AsyncWith)):
+            for item in n.items:
+                if item.optional_vars is not None:
+                    names = []
+                    _walk_target_names(item.optional_vars, names)
+                    for name in names:
+                        bump(name)
+        elif isinstance(n, ast.NamedExpr):
+            names = []
+            _walk_target_names(n.target, names)
+            for name in names:
+                bump(name)
+        elif isinstance(n, ast.ExceptHandler):
+            if n.name:
+                bump(n.name)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            bump(n.name)
+            for arg in list(n.args.posonlyargs) + list(n.args.args) + list(n.args.kwonlyargs):
+                bump(arg.arg)
+            if n.args.vararg:
+                bump(n.args.vararg.arg)
+            if n.args.kwarg:
+                bump(n.args.kwarg.arg)
+        elif isinstance(n, ast.Lambda):
+            for arg in list(n.args.posonlyargs) + list(n.args.args) + list(n.args.kwonlyargs):
+                bump(arg.arg)
+            if n.args.vararg:
+                bump(n.args.vararg.arg)
+            if n.args.kwarg:
+                bump(n.args.kwarg.arg)
+        elif isinstance(n, ast.comprehension):
+            names = []
+            _walk_target_names(n.target, names)
+            for name in names:
+                bump(name)
+        elif isinstance(n, ast.ClassDef):
+            bump(n.name)
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            for alias in n.names:
+                bump(alias.asname or alias.name.split(".")[0])
+        elif isinstance(n, ast.Delete):
+            names = []
+            for t in n.targets:
+                _walk_target_names(t, names)
+            for name in names:
+                bump(name)
+    return counts
+
+
+def _extract_readonly_module_int_constants(tree: ast.AST, binding_counts: Dict[str, int]) -> Dict[str, int]:
+    """Only allow single-binding, never-reassigned, never-shadowed module-level integer constants."""
+    result: Dict[str, int] = {}
+    if not isinstance(tree, ast.Module):
+        return result
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, int)
+            and not isinstance(stmt.value.value, bool)
+        ):
+            name = stmt.targets[0].id
+            if binding_counts.get(name, 0) == 1:
+                result[name] = stmt.value.value
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.value is not None
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, int)
+            and not isinstance(stmt.value.value, bool)
+        ):
+            name = stmt.target.id
+            if binding_counts.get(name, 0) == 1:
+                result[name] = stmt.value.value
+    return result
+
+
 class MicroPythonSafetyVisitor(ast.NodeVisitor):
     """Real AST security, import whitelist, anti-aliasing, and hardware Pin() whitelist validator."""
 
@@ -429,10 +571,12 @@ class MicroPythonSafetyVisitor(ast.NodeVisitor):
         self.allowed_pins = allowed_pins
         self.errors: List[Dict[str, str]] = []
         self.warnings: List[str] = []
-        self.int_constants: Dict[str, int] = {}
+        binding_counts = _collect_binding_counts(tree)
+        self.int_constants: Dict[str, int] = _extract_readonly_module_int_constants(tree, binding_counts)
         self.ast_pins: Set[str] = set()
         self.pin_aliases: Set[str] = {"Pin"}
         self.machine_aliases: Set[str] = {"machine"}
+        self.periph_aliases: Dict[str, str] = {p: p for p in (PERIPH_BUS_TYPES | PERIPH_SINGLE_PIN_TYPES)}
         self.has_while_true = False
         self.has_sleep_in_loop = False
         self.has_try_except = False
@@ -448,6 +592,33 @@ class MicroPythonSafetyVisitor(ast.NodeVisitor):
                 self.attr_value_ids.add(id(n.value))
                 if n.attr in ALLOWED_PIN_CONSTS:
                     self.pin_const_attr_val_ids.add(id(n.value))
+
+    def _is_pin_call_node(self, node: ast.AST) -> bool:
+        if not isinstance(node, ast.Call):
+            return False
+        name = self._call_name(node.func)
+        leaf = name.split(".")[-1]
+        return leaf in self.pin_aliases or any(name == f"{m}.Pin" for m in self.machine_aliases)
+
+    def _check_pin_number(self, lineno: int, pin_num: Optional[int], context_label: str):
+        if pin_num is None:
+            self.errors.append(
+                {
+                    "rule": "PIN_WHITELIST",
+                    "message": f"第 {lineno} 行 {context_label} 必须使用静态只读整数引脚编号，禁止变量重绑定、形参或动态引脚逃逸白名单",
+                }
+            )
+            return
+        gpio_name = f"GPIO{pin_num}"
+        self.ast_pins.add(gpio_name)
+        # Fail-Closed: empty allowed_pins blocks ALL Pin/peripheral pin calls!
+        if gpio_name not in self.allowed_pins:
+            self.errors.append(
+                {
+                    "rule": "PIN_WHITELIST",
+                    "message": f"第 {lineno} 行 {context_label} 使用的引脚 `{gpio_name}` 不在设备能力模型白名单内 (允许: {sorted(self.allowed_pins)})",
+                }
+            )
 
     def visit_Import(self, node: ast.Import):
         for alias in node.names:
@@ -487,19 +658,15 @@ class MicroPythonSafetyVisitor(ast.NodeVisitor):
                     )
                 elif mod == "machine" and alias.name == "Pin":
                     self.pin_aliases.add(alias.asname or "Pin")
-        self.generic_visit(node)
-
-    def visit_Assign(self, node: ast.Assign):
-        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, int) and not isinstance(node.value.value, bool):
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Name):
-                    self.int_constants[tgt.id] = node.value.value
+                elif mod == "machine" and alias.name in (PERIPH_BUS_TYPES | PERIPH_SINGLE_PIN_TYPES):
+                    self.periph_aliases[alias.asname or alias.name] = alias.name
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute):
-        if node.attr in FORBIDDEN_ATTR_NAMES:
+        # Block ALL dunder attributes (__traceback__, __dict__, __code__, __closure__, etc.) and frame/reflection attrs
+        if (node.attr.startswith("__") and node.attr.endswith("__")) or node.attr in FORBIDDEN_ATTR_NAMES:
             self.errors.append(
-                {"rule": "FORBIDDEN_API", "message": f"第 {node.lineno} 行禁止访问受限属性 `{node.attr}`"}
+                {"rule": "FORBIDDEN_API", "message": f"第 {node.lineno} 行禁止访问受限/反射属性 `{node.attr}`"}
             )
         # Strictly enforce ALLOWED_MACHINE_ATTRS on `machine.<attr>` access (blocks machine.reset/deepsleep/etc.)
         if isinstance(node.value, ast.Name) and node.value.id in self.machine_aliases:
@@ -516,6 +683,14 @@ class MicroPythonSafetyVisitor(ast.NodeVisitor):
                         {
                             "rule": "PIN_WHITELIST",
                             "message": f"第 {node.lineno} 行禁止将 `{node.value.id}.Pin` 赋值给变量或间接引用，必须直接调用",
+                        }
+                    )
+            elif node.attr in (PERIPH_BUS_TYPES | PERIPH_SINGLE_PIN_TYPES):
+                if id(node) not in self.direct_call_func_ids:
+                    self.errors.append(
+                        {
+                            "rule": "PIN_WHITELIST",
+                            "message": f"第 {node.lineno} 行禁止将 `{node.value.id}.{node.attr}` 赋值给变量或间接引用，必须直接调用",
                         }
                     )
         self.generic_visit(node)
@@ -535,6 +710,11 @@ class MicroPythonSafetyVisitor(ast.NodeVisitor):
         elif node.id in self.pin_aliases and id(node) not in self.direct_call_func_ids and id(node) not in self.pin_const_attr_val_ids:
             self.errors.append(
                 {"rule": "PIN_WHITELIST", "message": f"第 {node.lineno} 行禁止将 `{node.id}` 赋值给变量或间接引用，必须直接调用"}
+            )
+        # Peripheral classes (`UART`/`I2C`/`SPI`/`ADC`/`PWM`) may ONLY appear as direct Call.func
+        elif node.id in self.periph_aliases and id(node) not in self.direct_call_func_ids and id(node) not in self.attr_value_ids:
+            self.errors.append(
+                {"rule": "PIN_WHITELIST", "message": f"第 {node.lineno} 行禁止将硬件外设类 `{node.id}` 赋值给变量或间接引用，必须直接调用"}
             )
         # `machine` module may ONLY appear as direct Attribute.value (blocks `m2 = machine; m2.reset()`)
         elif node.id in self.machine_aliases and id(node) not in self.attr_value_ids:
@@ -572,6 +752,9 @@ class MicroPythonSafetyVisitor(ast.NodeVisitor):
             return self.int_constants[expr.id]
         return None
 
+    def _has_unpacking(self, node: ast.Call) -> bool:
+        return any(isinstance(a, ast.Starred) for a in node.args) or any(kw.arg is None for kw in node.keywords)
+
     def visit_Call(self, node: ast.Call):
         name = self._call_name(node.func)
         leaf = name.split(".")[-1]
@@ -581,51 +764,118 @@ class MicroPythonSafetyVisitor(ast.NodeVisitor):
                 {"rule": "FORBIDDEN_API", "message": f"第 {node.lineno} 行禁止调用危险内置/反射函数 `{name}`"}
             )
 
-        # Restrict file open(): ONLY read-only open("config.json", "r") allowed
+        # Restrict file open(): ONLY explicit read-only open("config.json", "r"/"rt"/"rb") or open("config.json")
         if leaf == "open":
-            path_arg = node.args[0] if node.args else None
-            mode_arg = node.args[1] if len(node.args) > 1 else None
-            for kw in node.keywords:
-                if kw.arg == "file":
-                    path_arg = kw.value
-                elif kw.arg == "mode":
-                    mode_arg = kw.value
-            path_val = path_arg.value if isinstance(path_arg, ast.Constant) and isinstance(path_arg.value, str) else None
-            mode_val = mode_arg.value if isinstance(mode_arg, ast.Constant) and isinstance(mode_arg.value, str) else "r"
-            if path_val != "config.json" or any(ch in mode_val for ch in ("w", "a", "+", "x")):
+            if self._has_unpacking(node) or len(node.args) > 2:
                 self.errors.append(
                     {
                         "rule": "PATH_SAFETY",
-                        "message": f"第 {node.lineno} 行仅允许只读访问 `config.json`，禁止访问 `{path_val or '<dynamic>'}` (mode={mode_val})",
+                        "message": f"第 {node.lineno} 行 open() 禁止使用 *args / **kwargs 或多余位置参数",
                     }
                 )
+            else:
+                path_arg = node.args[0] if node.args else None
+                mode_arg = node.args[1] if len(node.args) > 1 else None
+                unknown_kw = False
+                for kw in node.keywords:
+                    if kw.arg == "file":
+                        path_arg = kw.value
+                    elif kw.arg == "mode":
+                        mode_arg = kw.value
+                    else:
+                        unknown_kw = True
+                path_val = (
+                    path_arg.value
+                    if isinstance(path_arg, ast.Constant) and isinstance(path_arg.value, str)
+                    else None
+                )
+                if mode_arg is None:
+                    mode_ok = True
+                    mode_desc = "r(default)"
+                elif isinstance(mode_arg, ast.Constant) and isinstance(mode_arg.value, str):
+                    mode_ok = mode_arg.value in ALLOWED_READ_ONLY_MODES
+                    mode_desc = mode_arg.value
+                else:
+                    mode_ok = False
+                    mode_desc = "<dynamic>"
 
-        # Extract & verify actual Pin(...) calls against capability whitelist!
+                if unknown_kw or path_val != "config.json" or not mode_ok:
+                    self.errors.append(
+                        {
+                            "rule": "PATH_SAFETY",
+                            "message": f"第 {node.lineno} 行仅允许显式常量只读访问 `config.json` (r/rt/rb)，禁止 `{path_val or '<dynamic>'}` (mode={mode_desc})",
+                        }
+                    )
+
+        # Extract & verify actual Pin(...) calls against capability whitelist (Fail-Closed + no **kwargs)
         is_pin_call = leaf in self.pin_aliases or any(name == f"{m}.Pin" for m in self.machine_aliases)
         if is_pin_call:
-            pin_arg = node.args[0] if node.args else None
-            for kw in node.keywords:
-                if kw.arg == "id":
-                    pin_arg = kw.value
-            if pin_arg is not None:
-                pin_num = self._resolve_int(pin_arg)
-                if pin_num is not None:
-                    gpio_name = f"GPIO{pin_num}"
-                    self.ast_pins.add(gpio_name)
-                    if self.allowed_pins and gpio_name not in self.allowed_pins:
-                        self.errors.append(
-                            {
-                                "rule": "PIN_WHITELIST",
-                                "message": f"第 {node.lineno} 行代码使用的引脚 `{gpio_name}` 不在设备能力模型白名单内 (允许: {sorted(self.allowed_pins)})",
-                            }
-                        )
-                else:
+            if self._has_unpacking(node):
+                self.errors.append(
+                    {
+                        "rule": "PIN_WHITELIST",
+                        "message": f"第 {node.lineno} 行 Pin() 禁止使用 *args / **kwargs 动态传参绕过引脚白名单",
+                    }
+                )
+            else:
+                pin_arg = node.args[0] if node.args else None
+                for kw in node.keywords:
+                    if kw.arg == "id":
+                        pin_arg = kw.value
+                if pin_arg is None:
                     self.errors.append(
                         {
                             "rule": "PIN_WHITELIST",
-                            "message": f"第 {node.lineno} 行 Pin() 必须使用静态可验证的整数引脚编号，禁止动态引脚逃逸白名单",
+                            "message": f"第 {node.lineno} 行 Pin() 缺少合法静态整数引脚参数",
                         }
                     )
+                else:
+                    self._check_pin_number(node.lineno, self._resolve_int(pin_arg), "Pin()")
+
+        # Peripheral constructors: UART / I2C / SPI / ADC / PWM direct pin arguments
+        periph_kind = self.periph_aliases.get(leaf)
+        if not periph_kind:
+            for m in self.machine_aliases:
+                for p in PERIPH_BUS_TYPES | PERIPH_SINGLE_PIN_TYPES:
+                    if name == f"{m}.{p}":
+                        periph_kind = p
+                        break
+
+        if periph_kind in PERIPH_BUS_TYPES:
+            if self._has_unpacking(node):
+                self.errors.append(
+                    {
+                        "rule": "PIN_WHITELIST",
+                        "message": f"第 {node.lineno} 行 {periph_kind}() 禁止使用 *args / **kwargs 动态传参",
+                    }
+                )
+            else:
+                for kw in node.keywords:
+                    if kw.arg in PERIPH_PIN_KWARGS:
+                        if not self._is_pin_call_node(kw.value):
+                            self._check_pin_number(
+                                node.lineno,
+                                self._resolve_int(kw.value),
+                                f"{periph_kind}({kw.arg}=...)",
+                            )
+        elif periph_kind in PERIPH_SINGLE_PIN_TYPES:
+            if self._has_unpacking(node):
+                self.errors.append(
+                    {
+                        "rule": "PIN_WHITELIST",
+                        "message": f"第 {node.lineno} 行 {periph_kind}() 禁止使用 *args / **kwargs 动态传参",
+                    }
+                )
+            else:
+                first_pin = node.args[0] if node.args else None
+                for kw in node.keywords:
+                    if kw.arg in ("pin", "id"):
+                        first_pin = kw.value
+                if first_pin is not None and not self._is_pin_call_node(first_pin):
+                    # Direct integer pin passed to ADC(99) / PWM(99) must pass whitelist
+                    resolved = self._resolve_int(first_pin)
+                    if resolved is not None or isinstance(first_pin, ast.Constant):
+                        self._check_pin_number(node.lineno, resolved, f"{periph_kind}()")
 
         self.generic_visit(node)
 
@@ -681,7 +931,7 @@ def validate_micropython_code(
         pin = str(b.get("pin", "")).upper()
         if pin:
             binding_pins.add(pin)
-            if allowed_pins and pin not in allowed_pins:
+            if pin not in allowed_pins:
                 errors.append(
                     {
                         "rule": "PIN_WHITELIST",

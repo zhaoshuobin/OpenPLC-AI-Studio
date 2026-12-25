@@ -10,6 +10,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app import config
 from app.exceptions import (
     AppError,
+    SECURITY_RESPONSE_HEADERS,
     app_error_handler,
     current_byok_secret,
     http_exception_handler,
@@ -69,6 +70,8 @@ def create_app() -> FastAPI:
         try:
             response = await call_next(request)
             response.headers["X-Request-ID"] = rid
+            for hdr, val in SECURITY_RESPONSE_HEADERS.items():
+                response.headers.setdefault(hdr, val)
             return response
         finally:
             current_byok_secret.reset(token)
@@ -103,12 +106,16 @@ def create_app() -> FastAPI:
 
         @application.get("/{full_path:path}")
         def serve_spa(full_path: str):
-            if full_path.startswith("api/"):
+            if full_path == "api" or full_path.startswith("api/"):
                 raise AppError(404, "NOT_FOUND", f"API 路径 /{full_path} 不存在")
-            candidate = config.FRONTEND_DIST_DIR / full_path
-            if full_path and candidate.exists() and candidate.is_file():
-                return FileResponse(str(candidate))
-            return FileResponse(str(config.FRONTEND_DIST_DIR / "index.html"))
+            dist_root = config.FRONTEND_DIST_DIR.resolve()
+            if full_path:
+                candidate = (dist_root / full_path).resolve()
+                if not candidate.is_relative_to(dist_root):
+                    raise AppError(404, "NOT_FOUND", "请求的静态资源路径无效")
+                if candidate.exists() and candidate.is_file():
+                    return FileResponse(str(candidate))
+            return FileResponse(str(dist_root / "index.html"))
 
     return application
 

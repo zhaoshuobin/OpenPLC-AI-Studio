@@ -1,4 +1,5 @@
 import contextvars
+import logging
 import re
 import uuid
 from typing import Any, Optional
@@ -6,6 +7,14 @@ from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+
+logger = logging.getLogger("openplc.exceptions")
+
+SECURITY_RESPONSE_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+}
 
 # Per-request BYOK secret holder so redact_sensitive scrubs arbitrary user keys too
 current_byok_secret: contextvars.ContextVar[str] = contextvars.ContextVar("current_byok_secret", default="")
@@ -85,7 +94,7 @@ async def app_error_handler(request: Request, exc: AppError):
     rid = get_request_id(request)
     return JSONResponse(
         status_code=exc.status_code,
-        headers={"X-Request-ID": rid},
+        headers={"X-Request-ID": rid, **SECURITY_RESPONSE_HEADERS},
         content={
             "error": {
                 "code": exc.code,
@@ -101,7 +110,7 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
     rid = get_request_id(request)
     return JSONResponse(
         status_code=exc.status_code,
-        headers={"X-Request-ID": rid},
+        headers={"X-Request-ID": rid, **SECURITY_RESPONSE_HEADERS},
         content={
             "error": {
                 "code": f"HTTP_{exc.status_code}",
@@ -117,7 +126,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     rid = get_request_id(request)
     return JSONResponse(
         status_code=422,
-        headers={"X-Request-ID": rid},
+        headers={"X-Request-ID": rid, **SECURITY_RESPONSE_HEADERS},
         content={
             "error": {
                 "code": "VALIDATION_ERROR",
@@ -131,14 +140,20 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 async def unhandled_exception_handler(request: Request, exc: Exception):
     rid = get_request_id(request)
+    logger.exception(
+        "Unhandled server exception [request_id=%s path=%s]: %s",
+        rid,
+        request.url.path,
+        redact_sensitive(str(exc)),
+    )
     return JSONResponse(
         status_code=500,
-        headers={"X-Request-ID": rid},
+        headers={"X-Request-ID": rid, **SECURITY_RESPONSE_HEADERS},
         content={
             "error": {
                 "code": "INTERNAL_SERVER_ERROR",
                 "message": "服务器内部错误",
-                "details": redact_sensitive(str(exc)),
+                "details": None,
                 "request_id": rid,
             }
         },

@@ -1,0 +1,37 @@
+# Git metadata
+.git
+.gitignore
+
+# Local secrets & environment files (keep .env.example)
+.env
+.env.*
+!.env.example
+
+# Python virtualenvs, caches & runtime data
+backend/.venv
+backend/venv
+.venv
+venv
+backend/data
+data
+backend/__pycache__
+**/__pycache__
+**/*.pyc
+**/*.pyo
+backend/.pytest_cache
+.pytest_cache
+
+# Frontend host artifacts (rebuilt cleanly in multi-stage builder)
+frontend/node_modules
+frontend/dist
+
+# SQLite databases & journals
+*.db
+*.db*
+**/*.db*
+
+# Local QA screenshots & untracked review artifacts
+qa_screenshots
+REVIEW_REPORT.md
+docs/ACCEPTANCE_REPORT.md
+scripts/qa_ui_results.json

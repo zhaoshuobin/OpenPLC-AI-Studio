@@ -3,14 +3,17 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
+from app import config
 from app.auth import (
     clear_session_cookie,
     create_access_token,
+    enforce_rate_limit,
     get_current_user,
     get_user_accessible_project_ids,
     hash_password,
     require_admin,
     set_session_cookie,
+    try_resolve_user_from_request,
     verify_password,
     write_audit,
 )
@@ -69,8 +72,27 @@ def serialize_user(u: User) -> dict:
     }
 
 
+def _transfer_private_rag_to_admin(db: Session, target_id: int, admin_id: int) -> int:
+    transferred = (
+        db.query(RagDocument)
+        .filter(RagDocument.owner_id == target_id, RagDocument.scope == "private")
+        .update({RagDocument.owner_id: admin_id})
+    )
+    db.query(RagChunk).filter(RagChunk.owner_id == target_id, RagChunk.scope == "private").update(
+        {RagChunk.owner_id: admin_id}
+    )
+    return int(transferred or 0)
+
+
 @router.post("/auth/login")
 def login(body: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    login_limit = (
+        config.AUTH_LOGIN_RATE_LIMIT
+        if config.PUBLIC_DEMO_RATE_LIMIT <= 0
+        else min(config.AUTH_LOGIN_RATE_LIMIT, config.PUBLIC_DEMO_RATE_LIMIT)
+    )
+    enforce_rate_limit(request, bucket="auth_login", limit_per_min=login_limit)
+
     user = db.query(User).filter(User.username == body.username).first()
     if not user or not verify_password(body.password, user.password_hash):
         write_audit(db, request, user, "login_failed", "user", body.username, {"reason": "bad_credentials"}, 401)
@@ -91,10 +113,26 @@ def login(body: LoginRequest, request: Request, response: Response, db: Session 
 
 
 @router.post("/auth/logout")
-def logout(request: Request, response: Response, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def logout(request: Request, response: Response, db: Session = Depends(get_db)):
+    """Always clear HttpOnly session cookie even with missing/expired/invalid token, and revoke valid JWTs."""
     clear_session_cookie(response)
-    write_audit(db, request, user, "logout", "user", str(user.id), {}, 200)
-    return {"message": "已安全退出登录并清除会话 Cookie"}
+    user = try_resolve_user_from_request(request, db)
+    revoked = False
+    if user is not None:
+        user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
+        db.commit()
+        revoked = True
+    write_audit(
+        db,
+        request,
+        user,
+        "logout",
+        "user",
+        str(user.id) if user else "anonymous",
+        {"token_revoked": revoked},
+        200,
+    )
+    return {"message": "已安全退出登录并清除会话 Cookie", "token_revoked": revoked}
 
 
 @router.get("/me")
@@ -155,14 +193,8 @@ def disable_user(
         raise AppError(400, "CANNOT_DISABLE_SELF", "管理员不能禁用自己")
 
     target.active = False
-    transferred = (
-        db.query(RagDocument)
-        .filter(RagDocument.owner_id == target.id, RagDocument.scope == "private")
-        .update({RagDocument.owner_id: admin.id})
-    )
-    db.query(RagChunk).filter(RagChunk.owner_id == target.id, RagChunk.scope == "private").update(
-        {RagChunk.owner_id: admin.id}
-    )
+    target.token_version = int(getattr(target, "token_version", 1) or 1) + 1
+    transferred = _transfer_private_rag_to_admin(db, target.id, admin.id)
     db.commit()
     write_audit(
         db,
@@ -193,6 +225,9 @@ def update_user_permissions(
     if not target:
         raise AppError(404, "USER_NOT_FOUND", "目标用户不存在")
 
+    if body.active is False and target.id == admin.id:
+        raise AppError(400, "CANNOT_DISABLE_SELF", "管理员不能禁用自己")
+
     if body.quota_usd is not None and body.quota_usd < 0:
         raise AppError(422, "INVALID_QUOTA", "用户配额 quota_usd 必须 >= 0")
 
@@ -200,6 +235,7 @@ def update_user_permissions(
         raise AppError(400, "INVALID_PERMISSION", "角色 A 严格禁止授予原文下载/导出权限 (can_download 必须为 False)")
 
     changes = {}
+    transferred = 0
     for field in ("can_upload", "can_download", "can_generate", "active", "quota_usd"):
         val = getattr(body, field)
         if val is not None:
@@ -207,10 +243,19 @@ def update_user_permissions(
                 val = False
             setattr(target, field, val)
             changes[field] = val
+
+    if body.active is False:
+        target.token_version = int(getattr(target, "token_version", 1) or 1) + 1
+        transferred = _transfer_private_rag_to_admin(db, target.id, admin.id)
+        changes["transferred_private_rag_count"] = transferred
+
     db.commit()
     db.refresh(target)
     write_audit(db, request, admin, "user_permission_update", "user", str(target.id), changes, 200)
-    return serialize_user(target)
+    out = serialize_user(target)
+    if body.active is False:
+        out["transferred_private_rag_count"] = transferred
+    return out
 
 
 @router.get("/projects")

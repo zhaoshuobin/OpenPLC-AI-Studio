@@ -71,6 +71,7 @@ def create_access_token(user: User) -> str:
         "sub": str(user.id),
         "username": user.username,
         "role": user.role,
+        "tv": int(getattr(user, "token_version", 1) or 1),
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(hours=config.JWT_EXPIRE_HOURS)).timestamp()),
     }
@@ -99,18 +100,49 @@ def clear_session_cookie(response: Response):
     )
 
 
+def _extract_raw_token(
+    request: Request,
+    creds: Optional[HTTPAuthorizationCredentials] = None,
+) -> Optional[str]:
+    if creds and creds.credentials:
+        return creds.credentials
+    auth_hdr = (request.headers.get("Authorization") or "").strip()
+    if auth_hdr.lower().startswith("bearer "):
+        tok = auth_hdr[7:].strip()
+        if tok:
+            return tok
+    cookie_token = request.cookies.get(config.COOKIE_NAME)
+    if cookie_token:
+        return cookie_token
+    return None
+
+
+def try_resolve_user_from_request(request: Request, db: Session) -> Optional[User]:
+    """Best-effort token decode for logout without raising 401 on missing/expired/invalid tokens."""
+    token = _extract_raw_token(request)
+    if not token:
+        return None
+    try:
+        payload = jwt.decode(token, config.JWT_SECRET, algorithms=[config.JWT_ALGORITHM])
+        user_id = int(payload.get("sub"))
+    except Exception:
+        return None
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        return None
+    token_ver = int(payload.get("tv", 1))
+    current_ver = int(getattr(user, "token_version", 1) or 1)
+    if token_ver != current_ver:
+        return None
+    return user
+
+
 def get_current_user(
     request: Request,
     creds: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ) -> User:
-    token = None
-    if creds and creds.credentials:
-        token = creds.credentials
-    else:
-        cookie_token = request.cookies.get(config.COOKIE_NAME)
-        if cookie_token:
-            token = cookie_token
+    token = _extract_raw_token(request, creds)
 
     if not token:
         raise AppError(401, "UNAUTHORIZED", "未提供有效会话或认证 Token，请先登录")
@@ -126,6 +158,10 @@ def get_current_user(
         raise AppError(401, "USER_NOT_FOUND", "用户不存在")
     if not user.active:
         raise AppError(401, "USER_DISABLED", "该账号已被管理员禁用，无法访问")
+    token_ver = int(payload.get("tv", 1))
+    current_ver = int(getattr(user, "token_version", 1) or 1)
+    if token_ver != current_ver:
+        raise AppError(401, "TOKEN_REVOKED", "认证会话已失效或已退出登录，请重新登录")
     return user
 
 

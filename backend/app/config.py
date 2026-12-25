@@ -15,17 +15,44 @@ for env_candidate in (ROOT_DIR / ".env", BASE_DIR / ".env"):
 SERVICE_NAME = "openplc-ai-studio"
 SERVICE_VERSION = "2.0.0"
 APP_ENV = os.getenv("APP_ENV", "development").strip().lower()
-SEED_DEMO_ACCOUNTS = os.getenv("SEED_DEMO_ACCOUNTS", "true").strip().lower() in ("1", "true", "yes")
+
+_DEFAULT_DEV_JWT_SECRET = "openplc-ai-studio-dev-secret-change-in-production"
+_EXAMPLE_PLACEHOLDER_JWT_SECRET = "change-this-to-a-strong-random-secret-in-production"
+_WEAK_JWT_SECRETS = {
+    "",
+    _DEFAULT_DEV_JWT_SECRET,
+    _EXAMPLE_PLACEHOLDER_JWT_SECRET,
+}
+
+
+def resolve_seed_demo_accounts(app_env: str, raw_value: str | None) -> bool:
+    """Default to False in production when SEED_DEMO_ACCOUNTS is not explicitly set."""
+    if raw_value is None or raw_value.strip() == "":
+        return app_env != "production"
+    return raw_value.strip().lower() in ("1", "true", "yes")
+
+
+def validate_jwt_secret(app_env: str, raw_secret: str | None) -> str:
+    """Enforce strong, non-placeholder JWT_SECRET (>= 32 chars) in production."""
+    secret = (raw_secret or "").strip()
+    if app_env == "production":
+        if not secret or len(secret) < 32 or secret in _WEAK_JWT_SECRETS:
+            raise RuntimeError(
+                "SECURITY ERROR: APP_ENV=production 禁止使用空值、弱密钥（<32 字符）、默认开发密钥或 .env.example 占位密钥作为 JWT_SECRET"
+            )
+        return secret
+    if not secret or secret in _WEAK_JWT_SECRETS:
+        logger.warning("Using default development JWT_SECRET; set a strong >=32-char JWT_SECRET before production deployment.")
+        return secret or _DEFAULT_DEV_JWT_SECRET
+    return secret
+
+
+SEED_DEMO_ACCOUNTS = resolve_seed_demo_accounts(APP_ENV, os.getenv("SEED_DEMO_ACCOUNTS"))
 
 APP_HOST = os.getenv("APP_HOST", "0.0.0.0")
 APP_PORT = int(os.getenv("APP_PORT", "8000"))
 
-_DEFAULT_DEV_JWT_SECRET = "openplc-ai-studio-dev-secret-change-in-production"
-JWT_SECRET = os.getenv("JWT_SECRET", _DEFAULT_DEV_JWT_SECRET)
-if JWT_SECRET == _DEFAULT_DEV_JWT_SECRET:
-    if APP_ENV == "production":
-        raise RuntimeError("SECURITY ERROR: APP_ENV=production 禁止使用默认 JWT_SECRET，请通过环境变量配置强随机密钥")
-    logger.warning("Using default development JWT_SECRET; set JWT_SECRET env var before production deployment.")
+JWT_SECRET = validate_jwt_secret(APP_ENV, os.getenv("JWT_SECRET", _DEFAULT_DEV_JWT_SECRET))
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = int(os.getenv("JWT_EXPIRE_HOURS", "24"))
 
@@ -39,6 +66,7 @@ _raw_origins = os.getenv(
 CORS_ALLOW_ORIGINS = [o.strip() for o in _raw_origins.split(",") if o.strip() and o.strip() != "*"]
 
 PUBLIC_DEMO_RATE_LIMIT = int(os.getenv("PUBLIC_DEMO_RATE_LIMIT", "60"))
+AUTH_LOGIN_RATE_LIMIT = int(os.getenv("AUTH_LOGIN_RATE_LIMIT", "15"))
 
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data"))).resolve()
 DB_PATH = DATA_DIR / "openplc.db"

@@ -717,6 +717,7 @@ async def trigger_artifact_review(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    enforce_rate_limit(request, bucket="code_review")
     pid = resolve_project_id(db, user, request)
     art = db.query(CodeArtifact).filter(CodeArtifact.id == artifact_id).first()
     if not art:
@@ -724,6 +725,13 @@ async def trigger_artifact_review(
     assert_project_scope(db, user, art.project_id, pid)
     if user.role != "B" and art.created_by != user.id:
         raise AppError(403, "FORBIDDEN", "无权评审其他用户的代码产物")
+    if art.review_status in ("approved", "rejected"):
+        raise AppError(
+            409,
+            "ARTIFACT_REVIEW_LOCKED",
+            f"门禁拦截 (409)：代码产物 #{art.id} 已处于终态 `{art.review_status}`，禁止重新评审覆盖审查报告",
+            details={"artifact_id": art.id, "review_status": art.review_status},
+        )
 
     byok = extract_byok_config(request)
     fv = (

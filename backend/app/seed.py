@@ -1,5 +1,6 @@
 import hashlib
 import json
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app import config, database
@@ -104,11 +105,19 @@ DEFAULT_TEMPLATE_SCHEMA = {
 }
 
 
+def _ensure_sqlite_migrations():
+    with database.engine.begin() as conn:
+        cols = {row[1] for row in conn.execute(text("PRAGMA table_info(users)")).fetchall()}
+        if cols and "token_version" not in cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1"))
+
+
 def init_db_and_seed():
     from app.services.rag_service import index_document_chunks
 
     config.ensure_data_dirs(config.DATA_DIR)
     database.Base.metadata.create_all(bind=database.engine)
+    _ensure_sqlite_migrations()
     if not config.SEED_DEMO_ACCOUNTS:
         return
     db: Session = database.SessionLocal()
