@@ -1,0 +1,40 @@
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+
+# Data & Runtime Artifacts
+backend/data/
+*.db
+*.db-wal
+*.db-shm
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+npm-debug.log*
+
+# MiniProgram private config
+miniprogram/project.private.config.json
+
+# Large binary / media / VM files
+*.ova
+*.vmdk
+*.mp4
+*.webm
+*.zip
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

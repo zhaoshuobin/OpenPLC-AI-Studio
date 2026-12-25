@@ -1,0 +1,671 @@
+import ast
+import json
+import os
+import re
+from typing import Any, Dict, List, Optional, Set, Tuple
+import httpx
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from app import config
+from app.exceptions import AppError, redact_sensitive
+from app.models import LlmCall, User
+
+ALLOWED_IMPORT_MODULES: Set[str] = {
+    "machine",
+    "time",
+    "utime",
+    "json",
+    "ujson",
+    "math",
+    "plc_sdk",
+}
+
+ALLOWED_MACHINE_ATTRS: Set[str] = {
+    "Pin",
+    "ADC",
+    "PWM",
+    "I2C",
+    "SPI",
+    "UART",
+    "Timer",
+    "RTC",
+}
+
+FORBIDDEN_CALL_NAMES: Set[str] = {
+    "eval",
+    "exec",
+    "compile",
+    "__import__",
+    "getattr",
+    "setattr",
+    "delattr",
+    "globals",
+    "locals",
+    "vars",
+    "breakpoint",
+    "input",
+}
+
+FORBIDDEN_ATTR_NAMES: Set[str] = {
+    "mem8",
+    "mem16",
+    "mem32",
+    "esp_partition",
+    "bootloader",
+    "system",
+    "popen",
+    "__subclasses__",
+    "__globals__",
+    "__builtins__",
+    "__class__",
+    "__bases__",
+    "__mro__",
+}
+
+
+def list_public_providers() -> List[Dict[str, Any]]:
+    items = []
+    for key, cfg in config.LLM_PROVIDERS.items():
+        has_key = True if cfg["type"] == "mock" else bool(os.getenv(cfg["api_key_env"], "").strip())
+        items.append(
+            {
+                "provider": key,
+                "display_name": cfg["display_name"],
+                "type": cfg["type"],
+                "default_model": cfg["default_model"],
+                "models": cfg["models"],
+                "configured": has_key,
+                "supports_byok": cfg["type"] == "openai_compatible",
+                "prompt_price_per_1k": cfg["prompt_price_per_1k"],
+                "completion_price_per_1k": cfg["completion_price_per_1k"],
+            }
+        )
+    return items
+
+
+def check_user_quota(db: Session, user: User) -> float:
+    spent = (
+        db.query(func.coalesce(func.sum(LlmCall.cost_usd), 0.0))
+        .filter(LlmCall.user_id == user.id)
+        .scalar()
+    )
+    spent = float(spent or 0.0)
+    if spent >= float(user.quota_usd):
+        raise AppError(
+            429,
+            "QUOTA_EXCEEDED",
+            f"用户 {user.username} 已超出模型调用配额 (${spent:.4f} / ${user.quota_usd:.4f})",
+            details={"spent_usd": round(spent, 6), "quota_usd": user.quota_usd},
+        )
+    return spent
+
+
+def estimate_tokens(text: str) -> int:
+    return max(16, len(text) // 3)
+
+
+def record_llm_call(
+    db: Session,
+    project_id: int,
+    user: User,
+    provider: str,
+    model: str,
+    purpose: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    status: str = "success",
+    zero_cost: bool = False,
+) -> LlmCall:
+    cfg = config.LLM_PROVIDERS.get(provider) or list(config.LLM_PROVIDERS.values())[-1]
+    cost = 0.0 if zero_cost else (prompt_tokens / 1000.0) * cfg["prompt_price_per_1k"] + (
+        completion_tokens / 1000.0
+    ) * cfg["completion_price_per_1k"]
+    call = LlmCall(
+        project_id=project_id,
+        user_id=user.id,
+        provider=provider,
+        model=model,
+        purpose=purpose,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+        cost_usd=round(cost, 6),
+        status=status,
+    )
+    db.add(call)
+    db.commit()
+    db.refresh(call)
+    return call
+
+
+async def invoke_llm(
+    db: Session,
+    project_id: int,
+    user: User,
+    provider: Optional[str],
+    model: Optional[str],
+    purpose: str,
+    system_prompt: str,
+    user_prompt: str,
+    mock_response: str,
+    messages: Optional[List[Dict[str, str]]] = None,
+    byok: Optional[Dict[str, str]] = None,
+    json_mode: bool = False,
+    allow_fallback: bool = False,
+) -> Tuple[str, LlmCall, str]:
+    """Invoke either real OpenAI-compatible LLM (Env or BYOK) or offline Mock simulator.
+
+    SECURITY & INTEGRITY:
+    - Never pairs user-supplied byok_base with server LLM_API_KEY.
+    - Disables HTTP redirects to prevent SSRF bypasses.
+    - Never silently swallows upstream errors while charging real token prices.
+    """
+    check_user_quota(db, user)
+    byok = byok or {}
+    byok_key = byok.get("api_key", "").strip()
+    byok_base = byok.get("base_url", "").strip().rstrip("/")
+    byok_model = byok.get("model", "").strip()
+
+    if byok_base and not byok_key:
+        raise AppError(
+            400,
+            "INVALID_BYOK_CONFIG",
+            "安全拦截：禁止在未提供自定义 X-LLM-API-Key 时覆盖 X-LLM-Base-URL",
+        )
+
+    if not provider or provider not in config.LLM_PROVIDERS:
+        env_key = os.getenv("LLM_API_KEY", "").strip()
+        if (byok_key or env_key) and "openai_compatible" in config.LLM_PROVIDERS:
+            provider = "openai_compatible"
+        else:
+            provider = "mock_plc"
+
+    cfg = config.LLM_PROVIDERS[provider]
+    chosen_model = byok_model or model or cfg["default_model"]
+
+    msg_list = messages if messages is not None else [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+    prompt_chars = "".join(m.get("content", "") for m in msg_list)
+
+    if cfg["type"] == "openai_compatible":
+        if byok_key:
+            api_key = byok_key
+            base_url = byok_base or cfg["base_url"]
+        else:
+            api_key = os.getenv(cfg["api_key_env"], "").strip()
+            base_url = cfg["base_url"]
+
+        if not api_key:
+            if allow_fallback:
+                p_tok = estimate_tokens(prompt_chars)
+                c_tok = estimate_tokens(mock_response)
+                call = record_llm_call(
+                    db, project_id, user, provider, chosen_model, purpose, p_tok, c_tok, "fallback_mock", zero_cost=True
+                )
+                return mock_response, call, "fallback_mock"
+            raise AppError(
+                400,
+                "LLM_KEY_NOT_CONFIGURED",
+                "未配置真实模型 API Key，请提供 X-LLM-API-Key（BYOK）或切换至 mock_plc 离线模式",
+            )
+
+        payload: Dict[str, Any] = {
+            "model": chosen_model,
+            "messages": msg_list,
+            "temperature": 0.2,
+        }
+        if json_mode:
+            payload["response_format"] = {"type": "json_object"}
+
+        upstream_err: Optional[str] = None
+        upstream_status = 502
+        try:
+            async with httpx.AsyncClient(timeout=45.0, follow_redirects=False) as client:
+                resp = await client.post(
+                    f"{base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json=payload,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    content = data["choices"][0]["message"]["content"]
+                    usage = data.get("usage") or {}
+                    p_tok = int(usage.get("prompt_tokens") or estimate_tokens(prompt_chars))
+                    c_tok = int(usage.get("completion_tokens") or estimate_tokens(content))
+                    mode = "byok_real_api" if byok_key else "real_api"
+                    call = record_llm_call(db, project_id, user, provider, chosen_model, purpose, p_tok, c_tok, "success")
+                    return content, call, mode
+                upstream_err = f"上游返回 HTTP {resp.status_code}: {redact_sensitive(resp.text[:240])}"
+        except httpx.TimeoutException:
+            upstream_status = 504
+            upstream_err = "上游模型请求超时"
+        except Exception as exc:
+            upstream_err = f"上游模型网络或协议异常: {redact_sensitive(str(exc))}"
+
+        if allow_fallback:
+            p_tok = estimate_tokens(prompt_chars)
+            c_tok = estimate_tokens(mock_response)
+            call = record_llm_call(
+                db, project_id, user, provider, chosen_model, purpose, p_tok, c_tok, "fallback_mock", zero_cost=True
+            )
+            return mock_response, call, "fallback_mock"
+
+        record_llm_call(db, project_id, user, provider, chosen_model, purpose, 0, 0, "upstream_error", zero_cost=True)
+        raise AppError(upstream_status, "LLM_UPSTREAM_ERROR", upstream_err or "上游模型调用失败")
+
+    p_tok = estimate_tokens(prompt_chars)
+    c_tok = estimate_tokens(mock_response)
+    call = record_llm_call(db, project_id, user, provider, chosen_model, purpose, p_tok, c_tok, "success")
+    return mock_response, call, "mock"
+
+
+def generate_micropython_template(
+    frozen_package: Dict[str, Any],
+    capability: Dict[str, Any],
+    rag_refs: List[Dict[str, Any]],
+) -> Tuple[str, Dict[str, Any], Dict[str, Any]]:
+    nodes = frozen_package.get("nodes") or []
+    sampling_ms = 1000
+    temp_low = 45.0
+    temp_high = 55.0
+    pins_used: Dict[str, str] = {}
+    for n in nodes:
+        d = n.get("data") or {}
+        if d.get("sampling_ms"):
+            try:
+                sampling_ms = max(50, int(d["sampling_ms"]))
+            except Exception:
+                pass
+        if d.get("threshold_low") is not None:
+            try:
+                temp_low = float(d["threshold_low"])
+            except Exception:
+                pass
+        if d.get("threshold_high") is not None:
+            try:
+                temp_high = float(d["threshold_high"])
+            except Exception:
+                pass
+        pin = str(d.get("pin", "")).strip()
+        periph = str(d.get("peripheral", n.get("label", ""))).strip()
+        if pin and "," not in pin:
+            pins_used[periph or n["id"]] = pin
+
+    adc_pin, estop_pin, heater_pin, fan_pin = 1, 4, 12, 16
+    for k, p in pins_used.items():
+        m = re.search(r"GPIO(\d+)", p, re.IGNORECASE)
+        if not m:
+            continue
+        num = int(m.group(1))
+        if "ADC" in k or "温度" in k or "传感器" in k:
+            adc_pin = num
+        elif "急停" in k or "DI" in k:
+            estop_pin = num
+        elif "加热" in k or "继电器" in k:
+            heater_pin = num
+        elif "风扇" in k or "PWM" in k:
+            fan_pin = num
+
+    board = capability.get("board", "AI-PLC-S3-V2")
+    fw = capability.get("firmware_version", "v2.1.0")
+    cap_ver = capability.get("capability_version", "cap-2.1.0")
+
+    main_py = f'''"""
+OpenPLC-AI-Studio Generated MicroPython User Program
+Board: {board} | Firmware: {fw} | Capability: {cap_ver}
+Flow ID: {frozen_package.get("flow_id")} | Version: v{frozen_package.get("flow_version")}
+Snapshot Hash: {frozen_package.get("snapshot_hash", "")[:16]}
+"""
+import time
+import json
+from machine import Pin, ADC, PWM
+
+
+def load_config():
+    try:
+        with open("config.json", "r") as f:
+            return json.load(f)
+    except Exception:
+        return {{"sampling_ms": {sampling_ms}, "temp_low": {temp_low}, "temp_high": {temp_high}, "fan_duty": 614}}
+
+
+def read_temperature_c(adc_obj):
+    raw = adc_obj.read()
+    return round(20.0 + (raw / 4095.0) * 60.0, 2)
+
+
+def main():
+    cfg = load_config()
+    sampling_ms = max(50, int(cfg.get("sampling_ms", {sampling_ms})))
+    temp_low = float(cfg.get("temp_low", {temp_low}))
+    temp_high = float(cfg.get("temp_high", {temp_high}))
+    fan_duty = int(cfg.get("fan_duty", 614))
+
+    adc_temp = ADC(Pin({adc_pin}))
+    pin_estop = Pin({estop_pin}, Pin.IN, Pin.PULL_UP)
+    pin_heater = Pin({heater_pin}, Pin.OUT)
+    pwm_fan = PWM(Pin({fan_pin}), freq=1000)
+
+    pin_heater.value(0)
+    pwm_fan.duty(0)
+    print("[PLC] Started user control loop on {board}")
+
+    while True:
+        try:
+            if pin_estop.value() == 0:
+                pin_heater.value(0)
+                pwm_fan.duty(0)
+                print("[ALARM] E-STOP triggered on GPIO{estop_pin}! All relays OFF.")
+                time.sleep_ms(sampling_ms)
+                continue
+
+            temp = read_temperature_c(adc_temp)
+            if temp > 80.0:
+                pin_heater.value(0)
+                pwm_fan.duty(1023)
+                print("[ALARM] Over-temperature:", temp, "C -> Cut heater, Fan 100%")
+            elif temp < temp_low:
+                pin_heater.value(1)
+                pwm_fan.duty(0)
+                print("[CTRL] Temp:", temp, "C -> Heater ON, Fan OFF")
+            elif temp > temp_high:
+                pin_heater.value(0)
+                pwm_fan.duty(fan_duty)
+                print("[CTRL] Temp:", temp, "C -> Heater OFF, Fan 60%")
+            else:
+                print("[CTRL] Temp:", temp, "C -> Hold state")
+        except Exception as err:
+            pin_heater.value(0)
+            pwm_fan.duty(0)
+            print("[ERROR] Safe fail-stop triggered:", err)
+        time.sleep_ms(sampling_ms)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+    config_obj = {
+        "board": board,
+        "firmware_version": fw,
+        "capability_version": cap_ver,
+        "sampling_ms": sampling_ms,
+        "temp_low": temp_low,
+        "temp_high": temp_high,
+        "over_temp_limit": 80.0,
+        "fan_duty": 614,
+        "rag_citations": [{"id": r["id"], "title": r["title"], "version": r["version"]} for r in rag_refs],
+    }
+
+    io_binding = {
+        "board": board,
+        "capability_version": cap_ver,
+        "bindings": [
+            {"name": "adc_temp", "pin": f"GPIO{adc_pin}", "mode": "ADC_12BIT", "group": "AI_ADC"},
+            {"name": "pin_estop", "pin": f"GPIO{estop_pin}", "mode": "INPUT_PULL_UP", "group": "DI"},
+            {"name": "pin_heater", "pin": f"GPIO{heater_pin}", "mode": "RELAY", "group": "DO_RELAY"},
+            {"name": "pwm_fan", "pin": f"GPIO{fan_pin}", "mode": "PWM_1KHZ", "group": "PWM"},
+        ],
+    }
+    return main_py, config_obj, io_binding
+
+
+class MicroPythonSafetyVisitor(ast.NodeVisitor):
+    """Real AST security, import whitelist, and hardware Pin() whitelist validator."""
+
+    def __init__(self, allowed_pins: Set[str]):
+        self.allowed_pins = allowed_pins
+        self.errors: List[Dict[str, str]] = []
+        self.warnings: List[str] = []
+        self.int_constants: Dict[str, int] = {}
+        self.ast_pins: Set[str] = set()
+        self.pin_aliases: Set[str] = {"Pin"}
+        self.machine_aliases: Set[str] = {"machine"}
+        self.has_while_true = False
+        self.has_sleep_in_loop = False
+        self.has_try_except = False
+
+    def visit_Import(self, node: ast.Import):
+        for alias in node.names:
+            root = alias.name.split(".")[0]
+            if root not in ALLOWED_IMPORT_MODULES:
+                self.errors.append(
+                    {
+                        "rule": "FORBIDDEN_IMPORT",
+                        "message": f"第 {node.lineno} 行禁止导入模块 `{alias.name}`（仅允许: {sorted(ALLOWED_IMPORT_MODULES)}）",
+                    }
+                )
+            elif root == "machine":
+                self.machine_aliases.add(alias.asname or "machine")
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom):
+        mod = (node.module or "").split(".")[0]
+        if mod not in ALLOWED_IMPORT_MODULES:
+            self.errors.append(
+                {
+                    "rule": "FORBIDDEN_IMPORT",
+                    "message": f"第 {node.lineno} 行禁止从模块 `{node.module}` 导入（仅允许: {sorted(ALLOWED_IMPORT_MODULES)}）",
+                }
+            )
+        else:
+            for alias in node.names:
+                if alias.name == "*":
+                    self.errors.append(
+                        {"rule": "FORBIDDEN_IMPORT", "message": f"第 {node.lineno} 行禁止通配符导入 `from {mod} import *`"}
+                    )
+                elif mod == "machine" and alias.name not in ALLOWED_MACHINE_ATTRS:
+                    self.errors.append(
+                        {
+                            "rule": "FORBIDDEN_IMPORT",
+                            "message": f"第 {node.lineno} 行禁止从 machine 导入受限接口 `{alias.name}`",
+                        }
+                    )
+                elif mod == "machine" and alias.name == "Pin":
+                    self.pin_aliases.add(alias.asname or "Pin")
+        self.generic_visit(node)
+
+    def visit_Assign(self, node: ast.Assign):
+        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, int) and not isinstance(node.value.value, bool):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    self.int_constants[tgt.id] = node.value.value
+        self.generic_visit(node)
+
+    def visit_Attribute(self, node: ast.Attribute):
+        if node.attr in FORBIDDEN_ATTR_NAMES:
+            self.errors.append(
+                {"rule": "FORBIDDEN_API", "message": f"第 {node.lineno} 行禁止访问受限属性 `{node.attr}`"}
+            )
+        self.generic_visit(node)
+
+    def visit_Name(self, node: ast.Name):
+        if node.id in FORBIDDEN_ATTR_NAMES:
+            self.errors.append(
+                {"rule": "FORBIDDEN_API", "message": f"第 {node.lineno} 行禁止引用受限标识符 `{node.id}`"}
+            )
+        self.generic_visit(node)
+
+    def visit_Try(self, node: ast.Try):
+        self.has_try_except = True
+        self.generic_visit(node)
+
+    def visit_While(self, node: ast.While):
+        if isinstance(node.test, ast.Constant) and node.test.value is True:
+            self.has_while_true = True
+            for child in ast.walk(node):
+                if isinstance(child, ast.Call):
+                    fn_name = self._call_name(child.func)
+                    if fn_name in ("sleep", "sleep_ms", "sleep_us", "time.sleep", "time.sleep_ms", "utime.sleep_ms"):
+                        self.has_sleep_in_loop = True
+        self.generic_visit(node)
+
+    def _call_name(self, func: ast.AST) -> str:
+        if isinstance(func, ast.Name):
+            return func.id
+        if isinstance(func, ast.Attribute):
+            base = self._call_name(func.value)
+            return f"{base}.{func.attr}" if base else func.attr
+        return ""
+
+    def _resolve_int(self, expr: ast.AST) -> Optional[int]:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, int) and not isinstance(expr.value, bool):
+            return expr.value
+        if isinstance(expr, ast.Name) and expr.id in self.int_constants:
+            return self.int_constants[expr.id]
+        return None
+
+    def visit_Call(self, node: ast.Call):
+        name = self._call_name(node.func)
+        leaf = name.split(".")[-1]
+
+        if leaf in FORBIDDEN_CALL_NAMES:
+            self.errors.append(
+                {"rule": "FORBIDDEN_API", "message": f"第 {node.lineno} 行禁止调用危险内置/反射函数 `{name}`"}
+            )
+
+        # Restrict file open(): ONLY read-only open("config.json", "r") allowed
+        if leaf == "open":
+            path_arg = node.args[0] if node.args else None
+            mode_arg = node.args[1] if len(node.args) > 1 else None
+            for kw in node.keywords:
+                if kw.arg == "file":
+                    path_arg = kw.value
+                elif kw.arg == "mode":
+                    mode_arg = kw.value
+            path_val = path_arg.value if isinstance(path_arg, ast.Constant) and isinstance(path_arg.value, str) else None
+            mode_val = mode_arg.value if isinstance(mode_arg, ast.Constant) and isinstance(mode_arg.value, str) else "r"
+            if path_val != "config.json" or any(ch in mode_val for ch in ("w", "a", "+", "x")):
+                self.errors.append(
+                    {
+                        "rule": "PATH_SAFETY",
+                        "message": f"第 {node.lineno} 行仅允许只读访问 `config.json`，禁止访问 `{path_val or '<dynamic>'}` (mode={mode_val})",
+                    }
+                )
+
+        # Extract & verify actual Pin(...) calls against capability whitelist!
+        is_pin_call = leaf in self.pin_aliases or any(name == f"{m}.Pin" for m in self.machine_aliases)
+        if is_pin_call:
+            pin_arg = node.args[0] if node.args else None
+            for kw in node.keywords:
+                if kw.arg == "id":
+                    pin_arg = kw.value
+            if pin_arg is not None:
+                pin_num = self._resolve_int(pin_arg)
+                if pin_num is not None:
+                    gpio_name = f"GPIO{pin_num}"
+                    self.ast_pins.add(gpio_name)
+                    if self.allowed_pins and gpio_name not in self.allowed_pins:
+                        self.errors.append(
+                            {
+                                "rule": "PIN_WHITELIST",
+                                "message": f"第 {node.lineno} 行代码使用的引脚 `{gpio_name}` 不在设备能力模型白名单内 (允许: {sorted(self.allowed_pins)})",
+                            }
+                        )
+                else:
+                    self.errors.append(
+                        {
+                            "rule": "PIN_WHITELIST",
+                            "message": f"第 {node.lineno} 行 Pin() 必须使用静态可验证的整数引脚编号，禁止动态引脚逃逸白名单",
+                        }
+                    )
+
+        self.generic_visit(node)
+
+
+def validate_micropython_code(
+    main_py: str,
+    io_binding: Dict[str, Any],
+    capability: Dict[str, Any],
+) -> Dict[str, Any]:
+    errors: List[Dict[str, str]] = []
+    warnings: List[str] = []
+
+    for pattern, reason in config.FORBIDDEN_CODE_PATTERNS:
+        if pattern in main_py:
+            errors.append({"rule": "FORBIDDEN_API", "message": f"命中禁止模式 `{pattern}`: {reason}"})
+
+    max_bytes = int((capability.get("resource_limits") or {}).get("max_script_bytes", 65536))
+    size_bytes = len(main_py.encode("utf-8"))
+    if size_bytes > max_bytes:
+        errors.append({"rule": "RESOURCE_LIMIT", "message": f"代码体积 {size_bytes}B 超出板卡限制 {max_bytes}B"})
+
+    if "../" in main_py or "..\\" in main_py or "/etc/" in main_py or "/flash/boot.py" in main_py:
+        errors.append({"rule": "PATH_SAFETY", "message": "检测到非法文件系统路径访问"})
+
+    allowed_pins: Set[str] = set()
+    for cg in capability.get("channel_groups") or []:
+        for p in cg.get("ports") or []:
+            allowed_pins.add(str(p).upper())
+
+    tree = None
+    try:
+        tree = ast.parse(main_py)
+    except SyntaxError as exc:
+        errors.append({"rule": "SYNTAX", "message": f"Python 语法错误 (line {exc.lineno}): {exc.msg}"})
+
+    ast_pins: Set[str] = set()
+    has_while_true = False
+    has_sleep_in_loop = False
+    has_try_except = False
+
+    if tree is not None:
+        visitor = MicroPythonSafetyVisitor(allowed_pins)
+        visitor.visit(tree)
+        errors.extend(visitor.errors)
+        warnings.extend(visitor.warnings)
+        ast_pins = visitor.ast_pins
+        has_while_true = visitor.has_while_true
+        has_sleep_in_loop = visitor.has_sleep_in_loop
+        has_try_except = visitor.has_try_except
+
+    binding_pins: Set[str] = set()
+    for b in io_binding.get("bindings") or []:
+        pin = str(b.get("pin", "")).upper()
+        if pin:
+            binding_pins.add(pin)
+            if allowed_pins and pin not in allowed_pins:
+                errors.append(
+                    {
+                        "rule": "PIN_WHITELIST",
+                        "message": f"io_binding 引脚 `{pin}` 不在设备能力模型白名单内 (允许: {sorted(allowed_pins)})",
+                    }
+                )
+
+    return {
+        "passed": len(errors) == 0,
+        "size_bytes": size_bytes,
+        "max_script_bytes": max_bytes,
+        "checked_pins": sorted(ast_pins | binding_pins),
+        "ast_extracted_pins": sorted(ast_pins),
+        "has_while_true": has_while_true,
+        "has_sleep_in_loop": has_sleep_in_loop,
+        "has_try_except": has_try_except,
+        "whitelist_apis": config.PYTHON_API_WHITELIST,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def parse_structured_llm_json(raw_text: str) -> Optional[Dict[str, Any]]:
+    """Extract JSON object from raw LLM response (handles markdown code fences cleanly)."""
+    text = (raw_text or "").strip()
+    if "```json" in text:
+        text = text.split("```json", 1)[1].split("```", 1)[0].strip()
+    elif "```" in text:
+        text = text.split("```", 1)[1].split("```", 1)[0].strip()
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        m = re.search(r"\{.*\}", text, re.DOTALL)
+        if m:
+            try:
+                parsed = json.loads(m.group(0))
+                return parsed if isinstance(parsed, dict) else None
+            except Exception:
+                return None
+    return None
