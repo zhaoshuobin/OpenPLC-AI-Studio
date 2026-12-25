@@ -1,0 +1,83 @@
+<view class="container">
+  <!-- 顶部明确声明模拟 BLE 桩范围 -->
+  <view class="banner-warn">
+    <text class="banner-text">⚠️ {{modeBadge}} · 与 Web 端共用服务端协议</text>
+  </view>
+
+  <!-- 卡片 1：服务器连接与鉴权 -->
+  <view class="card">
+    <view class="card-header">
+      <text class="card-title">1. 连接 OpenPLC-AI-Studio 服务</text>
+      <text class="tag {{loggedIn ? 'tag-ok' : 'tag-gray'}}">{{loggedIn ? (user.username + ' (' + user.role + ')') : '未登录'}}</text>
+    </view>
+    <view class="row">
+      <input class="ipt" value="{{baseUrl}}" bindinput="onBaseUrlInput" placeholder="http://127.0.0.1:8000" />
+    </view>
+    <view class="btn-row">
+      <button class="btn btn-primary" size="mini" bindtap="loginAdmin">登录管理员 B (admin)</button>
+      <button class="btn btn-secondary" size="mini" bindtap="loginEngineerA">登录工程师 A (engineer_a)</button>
+    </view>
+  </view>
+
+  <!-- 卡片 2：BLE 模拟设备连接与能力上报 -->
+  <view class="card">
+    <view class="card-header">
+      <text class="card-title">2. 模拟 BLE 设备与能力上报</text>
+      <text class="tag {{bleConnected ? 'tag-ok' : 'tag-gray'}}">{{bleConnected ? '模拟已连' : '未连接'}}</text>
+    </view>
+    <view class="info-box" wx:if="{{bleConnected}}">
+      <view>设备标识：{{deviceInfo.device_uid}} ({{deviceInfo.chip}})</view>
+      <view>固件 / 协议：{{deviceInfo.firmware_version}} / {{deviceInfo.protocol_version}}</view>
+      <view>分包协商：min(MTU {{mtu}}-3, 特征缓冲 {{characteristicBytes}}B) = {{chunkMax}}B</view>
+      <view wx:if="{{capReportedVer}}">云端已缓存能力版本：{{capReportedVer}}</view>
+    </view>
+    <view class="btn-row">
+      <button class="btn btn-primary" size="mini" bindtap="scanAndConnect">扫描并连接模拟 PLC</button>
+      <button class="btn btn-indigo" size="mini" disabled="{{!loggedIn || !bleConnected}}" bindtap="reportCapabilities">上报能力快照 (仅 B)</button>
+    </view>
+  </view>
+
+  <!-- 卡片 3：拉取云端发布包 & BLE 分块中继下载 -->
+  <view class="card">
+    <view class="card-header">
+      <text class="card-title">3. 拉取发布包 & BLE 分块中继</text>
+      <text class="tag {{transferStatus === 'COMMITTED' ? 'tag-ok' : transferStatus === 'FAILED' || transferStatus === 'ABORTED' ? 'tag-err' : 'tag-blue'}}">{{transferStatus}}</text>
+    </view>
+    <view class="info-box" wx:if="{{latestRelease}}">
+      <view>发布包：{{latestRelease.release_id}} (flow v{{latestRelease.flow_version}})</view>
+      <view>能力版本：{{latestRelease.capability_version}} | 大小：{{latestRelease.manifest.package_size}}B</view>
+      <view class="mono">期望 SHA-256：{{latestRelease.manifest.package_sha256}}</view>
+    </view>
+    <view class="progress-wrap" wx:if="{{transferPercent > 0}}">
+      <progress percent="{{transferPercent}}" stroke-width="10" activeColor="{{transferStatus === 'COMMITTED' ? '#059669' : '#2563eb'}}" border-radius="8" />
+      <view class="progress-text">进度 {{transferPercent}}% ({{transferOffset}} / {{transferTotal}} B)</view>
+    </view>
+    <view class="btn-row">
+      <button class="btn btn-secondary" size="mini" disabled="{{!loggedIn}}" bindtap="loadLatestRelease">刷新云端发布包</button>
+      <button class="btn btn-primary" size="mini" disabled="{{!loggedIn || !bleConnected || !latestRelease || transferring}}" bindtap="startNormalRelay">正常分块下发</button>
+    </view>
+    <view class="btn-row">
+      <button class="btn btn-warn" size="mini" disabled="{{!loggedIn || !bleConnected || !latestRelease || transferring}}" bindtap="startResumeRelay">模拟断线 RESUME 续传</button>
+      <button class="btn btn-danger" size="mini" disabled="{{!transferring}}" bindtap="abortRelay">ABORT 中止</button>
+      <button class="btn btn-secondary" size="mini" bindtap="queryStatus">STATUS</button>
+    </view>
+  </view>
+
+  <!-- 卡片 4：运行日志与设备控制 -->
+  <view class="card">
+    <view class="card-header">
+      <text class="card-title">4. 协议帧日志 & 设备运行控制</text>
+      <button class="btn btn-secondary" size="mini" disabled="{{!loggedIn}}" bindtap="refreshRunLogs">拉取云端日志</button>
+    </view>
+    <view class="btn-row">
+      <button class="btn btn-ok" size="mini" disabled="{{!loggedIn}}" data-act="start" bindtap="sendRuntimeAction">启动</button>
+      <button class="btn btn-danger" size="mini" disabled="{{!loggedIn}}" data-act="stop" bindtap="sendRuntimeAction">停止</button>
+      <button class="btn btn-indigo" size="mini" disabled="{{!loggedIn}}" data-act="status" bindtap="sendRuntimeAction">状态</button>
+      <button class="btn btn-secondary" size="mini" disabled="{{!loggedIn}}" data-act="repl" bindtap="sendRuntimeAction">模拟 REPL</button>
+    </view>
+    <scroll-view scroll-y class="log-panel">
+      <view wx:if="{{logs.length === 0}}" class="log-empty">点击上方按钮开始 BLE 中继演示，实时 CRC32 / ACK / SHA-256 帧日志将显示在此...</view>
+      <view wx:for="{{logs}}" wx:key="index" class="log-line">{{item}}</view>
+    </scroll-view>
+  </view>
+</view>

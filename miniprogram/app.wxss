@@ -1,0 +1,11 @@
+page {
+  background-color: #f8fafc;
+  color: #0f172a;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 26rpx;
+  box-sizing: border-box;
+}
+
+view, text, button, input, scroll-view {
+  box-sizing: border-box;
+}

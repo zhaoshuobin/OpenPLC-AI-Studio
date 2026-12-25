@@ -1,0 +1,9 @@
+{
+  "desc": "OpenPLC-AI-Studio MiniProgram sitemap",
+  "rules": [
+    {
+      "action": "allow",
+      "page": "*"
+    }
+  ]
+}
