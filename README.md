@@ -107,10 +107,10 @@ cd frontend && npm run build
 
 ## 测试与安全验证
 
-本项目配备分层自动化测试与 GitHub Actions CI（`ruff` 静态检查、35 项后端红队单测、前端类型检查与构建、8 项小程序协议单测、密钥与 Web Storage 扫描、多阶段非 root Docker 镜像构建验证）：
+本项目配备分层自动化测试与 GitHub Actions CI（`ruff` 静态检查、39 项后端红队单测、前端类型检查与构建、8 项小程序协议单测、密钥与 Web Storage 扫描、多阶段非 root Docker 镜像构建验证）：
 
 ```bash
-# 1. 后端静态检查 + 功能与安全红队测试 (35 项)
+# 1. 后端静态检查 + 功能与安全红队测试 (39 项)
 ruff check --select E9,F63,F7,F82,F401 backend/app scripts
 pytest -v
 
@@ -135,7 +135,7 @@ python scripts/qa_ui_playwright.py http://127.0.0.1:8000
 OpenPLC-AI-Studio/
 ├── .github/workflows/ci.yml      # GitHub Actions 五维 CI 流水线（含 ruff + Docker 构建校验）
 ├── .dockerignore                 # 隔离本地密钥、虚拟环境与宿主机产物
-├── backend/                      # FastAPI + SQLite WAL + 混合 RAG + AST 安全沙箱 + 35 项红队单测
+├── backend/                      # FastAPI + SQLite WAL + 混合 RAG + AST 安全沙箱 + 39 项红队单测
 ├── frontend/                     # Vue 3 + Tailwind CSS + Vue Flow + Mermaid + ECharts 工业工作台
 ├── miniprogram/                  # 零依赖微信小程序 BLE 模拟中继终端 + 8 项 Node 协议单测
 ├── scripts/

@@ -118,6 +118,54 @@ def init_db_and_seed():
     config.ensure_data_dirs(config.DATA_DIR)
     database.Base.metadata.create_all(bind=database.engine)
     _ensure_sqlite_migrations()
+
+    # Optional production first-admin bootstrap (works even when SEED_DEMO_ACCOUNTS=false)
+    boot_u, boot_p = config.validate_bootstrap_admin(
+        config.BOOTSTRAP_ADMIN_USERNAME,
+        config.BOOTSTRAP_ADMIN_PASSWORD,
+    )
+    if boot_u and boot_p:
+        db_boot: Session = database.SessionLocal()
+        try:
+            has_admin = db_boot.query(User).filter(User.role == "B").first()
+            if not has_admin:
+                boot_admin = User(
+                    username=boot_u,
+                    password_hash=hash_password(boot_p),
+                    role="B",
+                    can_upload=True,
+                    can_download=True,
+                    can_generate=True,
+                    active=True,
+                    quota_usd=10.0,
+                )
+                db_boot.add(boot_admin)
+                db_boot.commit()
+                db_boot.refresh(boot_admin)
+
+                proj = db_boot.query(Project).first()
+                if not proj:
+                    proj = Project(
+                        name="默认工业控制项目",
+                        description="生产环境首个管理员初始化工作空间",
+                        tenant_key="tenant-default",
+                        owner_id=boot_admin.id,
+                    )
+                    db_boot.add(proj)
+                    db_boot.commit()
+                    db_boot.refresh(proj)
+
+                exists = (
+                    db_boot.query(ProjectMember)
+                    .filter(ProjectMember.project_id == proj.id, ProjectMember.user_id == boot_admin.id)
+                    .first()
+                )
+                if not exists:
+                    db_boot.add(ProjectMember(project_id=proj.id, user_id=boot_admin.id, role_in_project="owner"))
+                    db_boot.commit()
+        finally:
+            db_boot.close()
+
     if not config.SEED_DEMO_ACCOUNTS:
         return
     db: Session = database.SessionLocal()

@@ -39,7 +39,26 @@
         </div>
       </div>
 
-      <!-- ECharts Bar Chart -->
+      <!-- ECharts Mode Toggle & Canvas -->
+      <div class="flex items-center justify-between">
+        <span class="text-xs font-medium text-slate-700">可视化趋势与模型分布</span>
+        <div class="inline-flex p-0.5 bg-slate-100 rounded-lg text-xs">
+          <button
+            @click="switchChartMode('by_model')"
+            :class="chartMode === 'by_model' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'"
+            class="px-3 py-1 rounded-md font-medium transition"
+          >
+            按模型分布
+          </button>
+          <button
+            @click="switchChartMode('timeline')"
+            :class="chartMode === 'timeline' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'"
+            class="px-3 py-1 rounded-md font-medium transition"
+          >
+            调用时序趋势
+          </button>
+        </div>
+      </div>
       <div ref="chartEl" class="w-full border border-slate-200 rounded-xl bg-white" style="height: 240px;"></div>
 
       <!-- Call Details Table -->
@@ -85,11 +104,76 @@ const props = defineProps<{ projectId: number }>()
 const notice = ref('')
 const summary = ref<any>(null)
 const calls = ref<any[]>([])
+const chartData = ref<any>(null)
+const chartMode = ref<'by_model' | 'timeline'>('by_model')
 const chartEl = ref<HTMLElement | null>(null)
 let chartInstance: echarts.ECharts | null = null
 
 function handleResize() {
   chartInstance?.resize()
+}
+
+function renderChart() {
+  if (!chartEl.value || !chartData.value) return
+  if (!chartInstance) chartInstance = echarts.init(chartEl.value)
+  if (chartMode.value === 'timeline') {
+    chartInstance.setOption(
+      {
+        title: { text: '按时间顺序统计单次调用 Tokens 与费用趋势', left: 'center', top: 8, textStyle: { fontSize: 12, color: '#334155' } },
+        tooltip: { trigger: 'axis' },
+        legend: { bottom: 4, textStyle: { fontSize: 11 } },
+        grid: { left: 54, right: 56, top: 42, bottom: 38 },
+        xAxis: { type: 'category', data: chartData.value.timeline?.labels || [] },
+        yAxis: [
+          { type: 'value', name: 'Tokens' },
+          { type: 'value', name: 'USD' },
+        ],
+        series: [
+          {
+            name: 'Tokens',
+            type: 'line',
+            smooth: true,
+            data: chartData.value.timeline?.tokens || [],
+            itemStyle: { color: '#2563eb' },
+          },
+          {
+            name: 'Cost (USD)',
+            type: 'line',
+            yAxisIndex: 1,
+            smooth: true,
+            data: chartData.value.timeline?.cost_usd || [],
+            itemStyle: { color: '#059669' },
+          },
+        ],
+      },
+      true
+    )
+  } else {
+    chartInstance.setOption(
+      {
+        title: { text: '按 Provider / Model 汇总 Tokens 消耗', left: 'center', top: 8, textStyle: { fontSize: 12, color: '#334155' } },
+        tooltip: { trigger: 'axis' },
+        grid: { left: 50, right: 24, top: 42, bottom: 32 },
+        xAxis: { type: 'category', data: chartData.value.by_model?.labels || [] },
+        yAxis: { type: 'value', name: 'Tokens' },
+        series: [
+          {
+            name: 'Tokens',
+            type: 'bar',
+            barMaxWidth: 48,
+            data: chartData.value.by_model?.tokens || [],
+            itemStyle: { color: '#2563eb', borderRadius: [6, 6, 0, 0] },
+          },
+        ],
+      },
+      true
+    )
+  }
+}
+
+function switchChartMode(mode: 'by_model' | 'timeline') {
+  chartMode.value = mode
+  renderChart()
 }
 
 async function loadBilling() {
@@ -102,26 +186,8 @@ async function loadBilling() {
     ])
     summary.value = sRes
     calls.value = cRes.items || []
-
-    if (chartEl.value) {
-      if (!chartInstance) chartInstance = echarts.init(chartEl.value)
-      chartInstance.setOption({
-        title: { text: '按 Provider / Model 汇总 Tokens 消耗', left: 'center', top: 8, textStyle: { fontSize: 12, color: '#334155' } },
-        tooltip: { trigger: 'axis' },
-        grid: { left: 50, right: 24, top: 42, bottom: 32 },
-        xAxis: { type: 'category', data: chRes.by_model?.labels || [] },
-        yAxis: { type: 'value', name: 'Tokens' },
-        series: [
-          {
-            name: 'Tokens',
-            type: 'bar',
-            barMaxWidth: 48,
-            data: chRes.by_model?.tokens || [],
-            itemStyle: { color: '#2563eb', borderRadius: [6, 6, 0, 0] },
-          },
-        ],
-      })
-    }
+    chartData.value = chRes
+    renderChart()
   } catch (e: any) {
     notice.value = `加载计费统计失败 (${e.status || 'ERR'}): ${e.message}`
   }

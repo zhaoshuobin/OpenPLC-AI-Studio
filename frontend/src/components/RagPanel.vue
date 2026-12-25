@@ -99,10 +99,16 @@
       <!-- Right Hybrid Search & Document List -->
       <div class="lg:col-span-8 bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-4">
         <div class="flex flex-wrap gap-2">
+          <select v-model="searchScope" class="border border-slate-300 rounded-lg px-2.5 py-2 text-xs bg-white">
+            <option value="current">当前库 ({{ scope === 'public' ? '公共' : '私有' }})</option>
+            <option value="all">全部库</option>
+            <option value="public">仅公共库</option>
+            <option value="private">仅私有库</option>
+          </select>
           <input
             v-model="searchQ"
             @keyup.enter="runSearch"
-            class="flex-1 min-w-[200px] border border-slate-300 rounded-lg px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
+            class="flex-1 min-w-[180px] border border-slate-300 rounded-lg px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-blue-500"
             placeholder="混合检索（BM25 + 256维向量 RRF）：如 急停继电器、超温保护..."
           />
           <input v-model="filterBoard" class="w-32 border border-slate-300 rounded-lg px-2.5 py-2 text-xs font-mono" placeholder="板卡过滤" />
@@ -257,6 +263,7 @@ import { apiFetch } from '../api'
 
 const props = defineProps<{ user: any; projectId: number }>()
 const scope = ref<'public' | 'private'>('public')
+const searchScope = ref<'current' | 'all' | 'public' | 'private'>('current')
 const docs = ref<any[]>([])
 const searchQ = ref('')
 const filterBoard = ref('')
@@ -333,6 +340,10 @@ async function uploadDoc() {
 async function runSearch() {
   try {
     const params = new URLSearchParams({ q: searchQ.value, project_id: String(props.projectId) })
+    const effectiveScope = searchScope.value === 'current' ? scope.value : searchScope.value
+    if (effectiveScope === 'public' || effectiveScope === 'private') {
+      params.set('scope', effectiveScope)
+    }
     if (filterBoard.value.trim()) params.set('board', filterBoard.value.trim())
     if (filterFirmware.value.trim()) params.set('firmware', filterFirmware.value.trim())
     const res = await apiFetch(`/api/rag/search?${params.toString()}`)

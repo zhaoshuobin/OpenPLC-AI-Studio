@@ -26,6 +26,7 @@
               <th class="p-2.5">ID</th>
               <th class="p-2.5">用户名</th>
               <th class="p-2.5">角色</th>
+              <th class="p-2.5">项目成员</th>
               <th class="p-2.5">状态</th>
               <th class="p-2.5">上传/下载/生成</th>
               <th class="p-2.5">配额 (USD)</th>
@@ -40,13 +41,35 @@
                 <span :class="u.role === 'B' ? 'bg-slate-900 text-white' : 'bg-blue-50 text-blue-700'" class="px-2 py-0.5 rounded font-semibold">{{ u.role }}</span>
               </td>
               <td class="p-2.5">
+                <span
+                  :class="u.role === 'B' || memberUserIds.has(u.id) ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-slate-100 text-slate-500 border-slate-200'"
+                  class="px-2 py-0.5 rounded-full border text-[11px] font-medium"
+                >
+                  {{ u.role === 'B' ? '全局管理员' : memberUserIds.has(u.id) ? '本项目成员' : '非成员' }}
+                </span>
+              </td>
+              <td class="p-2.5">
                 <span :class="u.active ? 'text-emerald-700' : 'text-red-600 font-semibold'">{{ u.active ? '正常' : '已逻辑禁用' }}</span>
               </td>
               <td class="p-2.5 font-mono">{{ u.can_upload ? '✓' : '✕' }} / {{ u.can_download ? '✓' : '✕' }} / {{ u.can_generate ? '✓' : '✕' }}</td>
-              <td class="p-2.5 font-mono">${{ u.quota_usd }}</td>
-              <td class="p-2.5 space-x-1.5">
-                <button v-if="u.role === 'A'" @click="addToCurrentProject(u)" class="px-2 py-1 bg-slate-100 hover:bg-slate-200 rounded text-slate-700">授权当前项目</button>
-                <button v-if="u.role === 'A'" @click="removeFromCurrentProject(u)" class="px-2 py-1 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded text-amber-800">移出当前项目</button>
+              <td class="p-2.5">
+                <div class="flex items-center gap-1">
+                  <input
+                    v-model.number="quotaDrafts[u.id]"
+                    type="number"
+                    min="0"
+                    step="0.5"
+                    class="w-16 border border-slate-300 rounded px-1.5 py-0.5 font-mono text-xs"
+                  />
+                  <button @click="updateQuota(u)" class="px-1.5 py-0.5 bg-slate-100 hover:bg-slate-200 rounded text-[11px] text-slate-700">
+                    更新
+                  </button>
+                </div>
+              </td>
+              <td class="p-2.5 space-x-1 space-y-1">
+                <button v-if="u.role === 'A' && !memberUserIds.has(u.id)" @click="addToCurrentProject(u)" class="px-2 py-1 bg-slate-100 hover:bg-slate-200 rounded text-slate-700">授权当前项目</button>
+                <button v-if="u.role === 'A' && memberUserIds.has(u.id)" @click="removeFromCurrentProject(u)" class="px-2 py-1 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded text-amber-800">移出当前项目</button>
+                <button v-if="u.role === 'A' && u.active" @click="toggleUpload(u)" class="px-2 py-1 bg-slate-100 hover:bg-slate-200 rounded text-slate-700">切换上传权</button>
                 <button v-if="u.role === 'A' && u.active" @click="toggleGenerate(u)" class="px-2 py-1 bg-slate-100 hover:bg-slate-200 rounded text-slate-700">切换生成权</button>
                 <button v-if="u.role === 'A' && u.active" @click="disableUser(u)" class="px-2 py-1 bg-red-600 hover:bg-red-700 text-white rounded">逻辑禁用(RAG归B)</button>
                 <button v-if="u.role === 'A' && !u.active" @click="enableUser(u)" class="px-2 py-1 bg-emerald-600 text-white rounded">恢复启用</button>
@@ -121,6 +144,8 @@ const emit = defineEmits<{ (e: 'devices-changed'): void }>()
 const notice = ref('')
 const noticeType = ref<'ok' | 'error'>('ok')
 const users = ref<any[]>([])
+const memberUserIds = ref<Set<number>>(new Set())
+const quotaDrafts = ref<Record<number, number>>({})
 const auditLogs = ref<any[]>([])
 const capability = ref<any>(null)
 const newUser = ref({ username: '', password: '' })
@@ -133,12 +158,17 @@ function showMsg(msg: string, type: 'ok' | 'error' = 'ok') {
 
 async function loadAll() {
   try {
-    const [uRes, aRes, cRes] = await Promise.all([
+    const [uRes, mRes, aRes, cRes] = await Promise.all([
       apiFetch('/api/users'),
+      apiFetch(`/api/projects/${props.projectId}/members`).catch(() => ({ items: [] })),
       apiFetch('/api/audit-logs?limit=100'),
       props.deviceId !== null ? apiFetch(`/api/devices/${props.deviceId}/capabilities`).catch(() => null) : Promise.resolve(null),
     ])
     users.value = uRes.items || []
+    memberUserIds.value = new Set((mRes.items || []).map((m: any) => Number(m.user_id)))
+    const nextDrafts: Record<number, number> = {}
+    for (const u of users.value) nextDrafts[u.id] = Number(u.quota_usd ?? 0)
+    quotaDrafts.value = nextDrafts
     auditLogs.value = aRes.items || []
     capability.value = cRes
   } catch (e: any) {
@@ -168,6 +198,7 @@ async function addToCurrentProject(u: any) {
       body: JSON.stringify({ user_id: u.id, role_in_project: 'member' }),
     })
     showMsg(`已授权 ${u.username} 访问当前项目 #${props.projectId}`)
+    await loadAll()
   } catch (e: any) {
     showMsg(`授权失败: ${e.message}`, 'error')
   }
@@ -182,6 +213,37 @@ async function removeFromCurrentProject(u: any) {
     await loadAll()
   } catch (e: any) {
     showMsg(`移出失败 (${e.status || 'ERR'}): ${e.message}`, 'error')
+  }
+}
+
+async function toggleUpload(u: any) {
+  try {
+    await apiFetch(`/api/users/${u.id}/permissions`, {
+      method: 'PATCH',
+      body: JSON.stringify({ can_upload: !u.can_upload }),
+    })
+    showMsg(`已更新 ${u.username} 文档上传权限`)
+    await loadAll()
+  } catch (e: any) {
+    showMsg(`更新权限失败 (${e.status || 'ERR'}): ${e.message}`, 'error')
+  }
+}
+
+async function updateQuota(u: any) {
+  const nextQuota = Number(quotaDrafts.value[u.id])
+  if (!Number.isFinite(nextQuota) || nextQuota < 0) {
+    showMsg('配额必须为 >= 0 的有效数字', 'error')
+    return
+  }
+  try {
+    await apiFetch(`/api/users/${u.id}/permissions`, {
+      method: 'PATCH',
+      body: JSON.stringify({ quota_usd: nextQuota }),
+    })
+    showMsg(`已更新 ${u.username} 配额为 $${nextQuota}`)
+    await loadAll()
+  } catch (e: any) {
+    showMsg(`更新配额失败 (${e.status || 'ERR'}): ${e.message}`, 'error')
   }
 }
 

@@ -61,10 +61,16 @@
 
       <!-- Visual Editor -->
       <div v-if="tplMode === 'edit' && editSchema" class="space-y-3">
+        <div
+          v-if="!canEditCurrentTemplate"
+          class="p-2.5 bg-amber-50 border border-amber-200 text-amber-800 rounded-lg text-xs"
+        >
+          只读提示：当前问卷模板由管理员或其他用户创建，当前角色仅可查看结构，不可保存覆盖（可切换至「上传 JSON/YAML」创建属于自己的新模板）。
+        </div>
         <div class="flex items-center gap-2">
-          <input v-model="editSchema.title" class="flex-1 border border-slate-300 rounded-lg px-3 py-1.5 text-xs font-medium" placeholder="问卷标题" />
-          <button @click="addQuestion" class="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-xs">+ 新增题目</button>
-          <button @click="saveEditedTemplate" class="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-medium">保存为新版本</button>
+          <input v-model="editSchema.title" :disabled="!canEditCurrentTemplate" class="flex-1 border border-slate-300 rounded-lg px-3 py-1.5 text-xs font-medium disabled:bg-slate-100" placeholder="问卷标题" />
+          <button @click="addQuestion" :disabled="!canEditCurrentTemplate" class="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-800 rounded-lg text-xs">+ 新增题目</button>
+          <button @click="saveEditedTemplate" :disabled="!canEditCurrentTemplate" class="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-medium">保存为新版本</button>
         </div>
         <div class="space-y-2 max-h-64 overflow-y-auto">
           <div v-for="(q, idx) in editSchema.questions" :key="idx" class="p-2.5 border border-slate-200 rounded-lg bg-slate-50 grid grid-cols-12 gap-2 items-center text-xs">
@@ -322,6 +328,9 @@ const mermaidBox = ref<HTMLElement | null>(null)
 
 const currentTpl = computed(() => templates.value.find((t) => t.id === selectedTplId.value))
 const currentSchema = computed(() => currentTpl.value?.schema || null)
+const canEditCurrentTemplate = computed(
+  () => props.user?.role === 'B' || (currentTpl.value && currentTpl.value.created_by === props.user?.id)
+)
 
 function showMsg(msg: string, type: 'ok' | 'error' = 'ok') {
   notice.value = msg

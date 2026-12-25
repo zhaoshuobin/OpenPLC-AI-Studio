@@ -9,7 +9,7 @@ import threading
 import time
 from collections import deque
 from datetime import datetime, timedelta, timezone
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import jwt
@@ -300,8 +300,8 @@ def _is_forbidden_ip(ip_str: str) -> bool:
     )
 
 
-def validate_safe_external_url(url: str) -> str:
-    """Strictly validate BYOK base_url against SSRF (HTTPS only, public routable hosts only)."""
+def resolve_and_validate_external_url(url: str) -> Tuple[str, List[str]]:
+    """Strictly validate BYOK base_url against SSRF and return (cleaned_url, verified_public_ips) for IP pinning."""
     cleaned = url.strip().rstrip("/")
     parsed = urlparse(cleaned)
     if parsed.scheme.lower() != "https":
@@ -318,7 +318,7 @@ def validate_safe_external_url(url: str) -> str:
     try:
         if _is_forbidden_ip(hostname):
             raise AppError(400, "UNSAFE_BASE_URL", "禁止将 X-LLM-Base-URL 指向内网、回环或云元数据 IP")
-        return cleaned
+        return cleaned, [hostname]
     except ValueError:
         pass
 
@@ -331,6 +331,8 @@ def validate_safe_external_url(url: str) -> str:
 
     if not infos:
         raise AppError(400, "UNSAFE_BASE_URL", "无法解析 X-LLM-Base-URL 目标地址")
+
+    verified_ips: List[str] = []
     for info in infos:
         resolved_ip = info[4][0]
         try:
@@ -338,10 +340,18 @@ def validate_safe_external_url(url: str) -> str:
                 raise AppError(400, "UNSAFE_BASE_URL", "X-LLM-Base-URL 解析到受限内网或链路本地地址，已拦截")
         except ValueError:
             raise AppError(400, "UNSAFE_BASE_URL", "X-LLM-Base-URL 解析结果非法")
+        if resolved_ip not in verified_ips:
+            verified_ips.append(resolved_ip)
+    return cleaned, verified_ips
+
+
+def validate_safe_external_url(url: str) -> str:
+    """Strictly validate BYOK base_url against SSRF (HTTPS only, public routable hosts only)."""
+    cleaned, _ = resolve_and_validate_external_url(url)
     return cleaned
 
 
-def extract_byok_config(request: Request) -> Dict[str, str]:
+def extract_byok_config(request: Request) -> Dict[str, Any]:
     """Read ephemeral BYOK overrides synchronously (compatibility helper).
 
     SECURITY: Never allow X-LLM-Base-URL without X-LLM-API-Key (prevents exfiltrating server LLM_API_KEY).
@@ -356,18 +366,20 @@ def extract_byok_config(request: Request) -> Dict[str, str]:
             "INVALID_BYOK_CONFIG",
             "安全拦截：仅在同时提供自定义 X-LLM-API-Key 时才允许覆盖 X-LLM-Base-URL（严禁向外部地址转发服务端密钥）",
         )
+    resolved_ips: List[str] = []
     if base_url:
-        base_url = validate_safe_external_url(base_url)
+        base_url, resolved_ips = resolve_and_validate_external_url(base_url)
 
     return {
         "api_key": api_key,
         "base_url": base_url,
         "model": model,
+        "resolved_ips": resolved_ips,
     }
 
 
-async def extract_byok_config_async(request: Request) -> Dict[str, str]:
-    """Async BYOK extractor offloading blocking DNS SSRF checks to a worker thread."""
+async def extract_byok_config_async(request: Request) -> Dict[str, Any]:
+    """Async BYOK extractor offloading blocking DNS SSRF checks to a worker thread and pinning resolved IPs."""
     api_key = (request.headers.get("X-LLM-API-Key") or "").strip()
     base_url = (request.headers.get("X-LLM-Base-URL") or "").strip().rstrip("/")
     model = (request.headers.get("X-LLM-Model") or "").strip()
@@ -378,13 +390,15 @@ async def extract_byok_config_async(request: Request) -> Dict[str, str]:
             "INVALID_BYOK_CONFIG",
             "安全拦截：仅在同时提供自定义 X-LLM-API-Key 时才允许覆盖 X-LLM-Base-URL（严禁向外部地址转发服务端密钥）",
         )
+    resolved_ips: List[str] = []
     if base_url:
-        base_url = await asyncio.to_thread(validate_safe_external_url, base_url)
+        base_url, resolved_ips = await asyncio.to_thread(resolve_and_validate_external_url, base_url)
 
     return {
         "api_key": api_key,
         "base_url": base_url,
         "model": model,
+        "resolved_ips": resolved_ips,
     }
 
 

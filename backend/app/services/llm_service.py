@@ -1,15 +1,50 @@
 import ast
+import asyncio
 import json
 import os
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 import httpx
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import config
+from app.auth import resolve_and_validate_external_url
 from app.exceptions import AppError, redact_sensitive
 from app.models import LlmCall, User
+
+
+class PinnedIPTransport(httpx.AsyncHTTPTransport):
+    """Custom httpx transport that pins TCP connection to a pre-verified public IP (blocks DNS rebinding TOCTOU)."""
+
+    def __init__(self, pinned_host: str, pinned_ip: str, pinned_port: Optional[int] = None, **kwargs):
+        super().__init__(**kwargs)
+        self.pinned_host = pinned_host.lower()
+        self.pinned_ip = pinned_ip
+        self.pinned_port = pinned_port
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if (request.url.host or "").lower() == self.pinned_host:
+            connect_host = f"[{self.pinned_ip}]" if ":" in self.pinned_ip else self.pinned_ip
+            host_hdr = (
+                f"{self.pinned_host}:{self.pinned_port}"
+                if self.pinned_port and self.pinned_port != 443
+                else self.pinned_host
+            )
+            pinned_url = request.url.copy_with(host=connect_host)
+            headers = request.headers.copy()
+            headers["host"] = host_hdr
+            extensions = dict(request.extensions or {})
+            extensions["sni_hostname"] = self.pinned_host.encode("ascii")
+            request = httpx.Request(
+                method=request.method,
+                url=pinned_url,
+                headers=headers,
+                stream=request.stream,
+                extensions=extensions,
+            )
+        return await super().handle_async_request(request)
 
 ALLOWED_IMPORT_MODULES: Set[str] = {
     "machine",
@@ -172,7 +207,7 @@ async def invoke_llm(
     user_prompt: str,
     mock_response: str,
     messages: Optional[List[Dict[str, str]]] = None,
-    byok: Optional[Dict[str, str]] = None,
+    byok: Optional[Dict[str, Any]] = None,
     json_mode: bool = False,
     allow_fallback: bool = False,
 ) -> Tuple[str, LlmCall, str]:
@@ -250,8 +285,22 @@ async def invoke_llm(
 
         upstream_err: Optional[str] = None
         upstream_status = 502
+        client_kwargs: Dict[str, Any] = {"timeout": 45.0, "follow_redirects": False}
+        if byok_base:
+            pinned_ips = list(byok.get("resolved_ips") or [])
+            if not pinned_ips:
+                byok_base, pinned_ips = await asyncio.to_thread(resolve_and_validate_external_url, byok_base)
+                base_url = byok_base
+            parsed_base = urlparse(base_url)
+            if parsed_base.hostname and pinned_ips:
+                client_kwargs["transport"] = PinnedIPTransport(
+                    pinned_host=parsed_base.hostname,
+                    pinned_ip=pinned_ips[0],
+                    pinned_port=parsed_base.port,
+                )
+
         try:
-            async with httpx.AsyncClient(timeout=45.0, follow_redirects=False) as client:
+            async with httpx.AsyncClient(**client_kwargs) as client:
                 resp = await client.post(
                     f"{base_url}/chat/completions",
                     headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
@@ -598,26 +647,57 @@ class MicroPythonSafetyVisitor(ast.NodeVisitor):
         self.errors: List[Dict[str, str]] = []
         self.warnings: List[str] = []
         binding_counts = _collect_binding_counts(tree)
+        self.binding_counts = binding_counts
         self.int_constants: Dict[str, int] = _extract_readonly_module_int_constants(tree, binding_counts)
         self.ast_pins: Set[str] = set()
         self.pin_aliases: Set[str] = {"Pin"}
         self.machine_aliases: Set[str] = {"machine"}
         self.periph_aliases: Dict[str, str] = {p: p for p in (PERIPH_BUS_TYPES | PERIPH_SINGLE_PIN_TYPES)}
+        self.pin_var_names: Set[str] = set()
         self.has_while_true = False
         self.has_sleep_in_loop = False
         self.has_try_except = False
 
-        # Pre-compute AST node IDs used strictly as direct Call.func or allowed Attribute.value
+        # Pre-compute AST node IDs used strictly as direct Call.func or allowed Attribute.value,
+        # plus early import aliases so `pin_var_names` recognizes aliased `p = P(1)` bindings.
         self.direct_call_func_ids: Set[int] = set()
         self.attr_value_ids: Set[int] = set()
         self.pin_const_attr_val_ids: Set[int] = set()
         for n in ast.walk(tree):
-            if isinstance(n, ast.Call):
+            if isinstance(n, ast.Import):
+                for alias in n.names:
+                    if alias.name.split(".")[0] == "machine":
+                        self.machine_aliases.add(alias.asname or "machine")
+            elif isinstance(n, ast.ImportFrom):
+                if (n.module or "").split(".")[0] == "machine":
+                    for alias in n.names:
+                        if alias.name == "Pin":
+                            self.pin_aliases.add(alias.asname or "Pin")
+            elif isinstance(n, ast.Call):
                 self.direct_call_func_ids.add(id(n.func))
             elif isinstance(n, ast.Attribute):
                 self.attr_value_ids.add(id(n.value))
                 if n.attr in ALLOWED_PIN_CONSTS:
                     self.pin_const_attr_val_ids.add(id(n.value))
+
+        # Track variables explicitly single-bound to a direct Pin(...) call (for safe `ADC(p)` / `PWM(p)`)
+        for n in ast.walk(tree):
+            if (
+                isinstance(n, ast.Assign)
+                and len(n.targets) == 1
+                and isinstance(n.targets[0], ast.Name)
+                and binding_counts.get(n.targets[0].id, 0) == 1
+                and self._is_pin_call_node(n.value)
+            ):
+                self.pin_var_names.add(n.targets[0].id)
+            elif (
+                isinstance(n, ast.AnnAssign)
+                and isinstance(n.target, ast.Name)
+                and n.value is not None
+                and binding_counts.get(n.target.id, 0) == 1
+                and self._is_pin_call_node(n.value)
+            ):
+                self.pin_var_names.add(n.target.id)
 
     def _is_pin_call_node(self, node: ast.AST) -> bool:
         if not isinstance(node, ast.Call):
@@ -753,8 +833,21 @@ class MicroPythonSafetyVisitor(ast.NodeVisitor):
         self.has_try_except = True
         self.generic_visit(node)
 
+    def _is_constant_truthy_test(self, test: ast.AST) -> bool:
+        if isinstance(test, ast.Constant):
+            if test.value is True:
+                return True
+            if isinstance(test.value, (int, float)) and not isinstance(test.value, bool):
+                return test.value != 0
+            if isinstance(test.value, str):
+                return len(test.value) > 0
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            if isinstance(test.operand, ast.Constant):
+                return not bool(test.operand.value)
+        return False
+
     def visit_While(self, node: ast.While):
-        if isinstance(node.test, ast.Constant) and node.test.value is True:
+        if self._is_constant_truthy_test(node.test):
             self.has_while_true = True
             for child in ast.walk(node):
                 if isinstance(child, ast.Call):
@@ -901,9 +994,13 @@ class MicroPythonSafetyVisitor(ast.NodeVisitor):
                     if isinstance(first_pin, ast.Constant):
                         self._check_pin_number(node.lineno, self._resolve_int(first_pin), f"{periph_kind}()")
                     elif isinstance(first_pin, ast.Name):
-                        # Simple variable (e.g. `p = Pin(1); ADC(p)`) is allowed unless it is a module int constant
-                        if first_pin.id in self.int_constants:
+                        # Only allow single-bound `p = Pin(...)` vars or read-only whitelisted int constants
+                        if first_pin.id in self.pin_var_names:
+                            pass
+                        elif first_pin.id in self.int_constants:
                             self._check_pin_number(node.lineno, self.int_constants[first_pin.id], f"{periph_kind}()")
+                        else:
+                            self._check_pin_number(node.lineno, None, f"{periph_kind}()")
                     else:
                         # Reject arbitrary dynamic expressions such as ADC(1 + 98) or PWM(int("99"))
                         self._check_pin_number(node.lineno, None, f"{periph_kind}()")

@@ -47,7 +47,28 @@ def validate_jwt_secret(app_env: str, raw_secret: str | None) -> str:
     return secret
 
 
+def validate_bootstrap_admin(username: str | None, password: str | None) -> tuple[str, str]:
+    """Validate optional production bootstrap admin credentials (min 8 chars, never admin123)."""
+    u = (username or "").strip()
+    p = (password or "").strip()
+    if not u and not p:
+        return "", ""
+    if not u or not p:
+        raise RuntimeError(
+            "SECURITY ERROR: BOOTSTRAP_ADMIN_USERNAME 与 BOOTSTRAP_ADMIN_PASSWORD 必须同时配置"
+        )
+    if len(p) < 8 or p == "admin123":
+        raise RuntimeError(
+            "SECURITY ERROR: BOOTSTRAP_ADMIN_PASSWORD 长度必须 >= 8 且禁止使用弱口令 admin123"
+        )
+    return u, p
+
+
 SEED_DEMO_ACCOUNTS = resolve_seed_demo_accounts(APP_ENV, os.getenv("SEED_DEMO_ACCOUNTS"))
+BOOTSTRAP_ADMIN_USERNAME, BOOTSTRAP_ADMIN_PASSWORD = validate_bootstrap_admin(
+    os.getenv("BOOTSTRAP_ADMIN_USERNAME"),
+    os.getenv("BOOTSTRAP_ADMIN_PASSWORD"),
+)
 
 APP_HOST = os.getenv("APP_HOST", "0.0.0.0")
 APP_PORT = int(os.getenv("APP_PORT", "8000"))

@@ -186,19 +186,27 @@
             <span class="text-[10px] text-slate-400">设置</span>
           </button>
 
-          <div class="flex items-center justify-between px-2 py-1.5 rounded-lg bg-slate-950/60">
+          <div class="flex items-center justify-between px-2 py-1.5 rounded-lg bg-slate-950/60 gap-1.5">
             <div class="min-w-0">
               <div class="text-xs font-semibold text-white truncate">{{ user.username }}</div>
               <div class="text-[10px] text-slate-400">
                 {{ user.role === 'B' ? '管理员 (Role B)' : '工程师 (Role A)' }}
               </div>
             </div>
-            <button
-              @click="logout"
-              class="px-2.5 py-1 text-[11px] bg-slate-800 hover:bg-red-600/80 text-slate-300 hover:text-white rounded-md transition"
-            >
-              退出
-            </button>
+            <div class="flex items-center gap-1 shrink-0">
+              <button
+                @click="openPwdModal"
+                class="px-2 py-1 text-[11px] bg-slate-800 hover:bg-blue-600/80 text-slate-300 hover:text-white rounded-md transition"
+              >
+                改密
+              </button>
+              <button
+                @click="logout"
+                class="px-2 py-1 text-[11px] bg-slate-800 hover:bg-red-600/80 text-slate-300 hover:text-white rounded-md transition"
+              >
+                退出
+              </button>
+            </div>
           </div>
         </div>
       </aside>
@@ -292,6 +300,72 @@
     </template>
 
     <ByokModal :open="byokModalOpen" @close="byokModalOpen = false" />
+
+    <!-- Change Password Modal -->
+    <div v-if="pwdModalOpen" class="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
+      <div class="bg-white rounded-2xl max-w-md w-full border border-slate-200 shadow-2xl overflow-hidden">
+        <div class="px-5 py-4 bg-slate-900 text-white flex items-center justify-between">
+          <div>
+            <h3 class="font-semibold text-sm">修改当前账号密码</h3>
+            <p class="text-[11px] text-slate-400 mt-0.5">改密后旧会话 Token 将立即吊销并自动签发新凭证</p>
+          </div>
+          <button @click="pwdModalOpen = false" class="text-slate-400 hover:text-white text-sm px-2 py-1">✕</button>
+        </div>
+
+        <div class="p-5 space-y-3.5 text-xs">
+          <div
+            v-if="pwdMsg"
+            :class="pwdMsgType === 'error' ? 'bg-red-50 border-red-200 text-red-700' : 'bg-emerald-50 border-emerald-200 text-emerald-700'"
+            class="p-2.5 rounded-lg border"
+          >
+            {{ pwdMsg }}
+          </div>
+          <div>
+            <label class="block text-slate-600 mb-1">原密码</label>
+            <input
+              v-model="pwdForm.old_password"
+              type="password"
+              autocomplete="current-password"
+              class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+              placeholder="输入当前密码"
+            />
+          </div>
+          <div>
+            <label class="block text-slate-600 mb-1">新密码（至少 6 位）</label>
+            <input
+              v-model="pwdForm.new_password"
+              type="password"
+              autocomplete="new-password"
+              class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+              placeholder="输入新密码"
+            />
+          </div>
+          <div>
+            <label class="block text-slate-600 mb-1">确认新密码</label>
+            <input
+              v-model="pwdForm.confirm_password"
+              type="password"
+              autocomplete="new-password"
+              @keyup.enter="submitChangePassword"
+              class="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+              placeholder="再次输入新密码"
+            />
+          </div>
+          <div class="flex justify-end gap-2 pt-2">
+            <button @click="pwdModalOpen = false" class="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-medium">
+              关闭
+            </button>
+            <button
+              @click="submitChangePassword"
+              :disabled="pwdSubmitting"
+              class="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg font-medium"
+            >
+              {{ pwdSubmitting ? '提交中...' : '确认修改密码' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -312,7 +386,16 @@ const loginForm = ref({ username: '', password: '' })
 const loginErr = ref('')
 const loggingIn = ref(false)
 
-const showDemoAccounts = import.meta.env.VITE_SHOW_DEMO_ACCOUNTS !== 'false'
+const serverShowDemoAccounts = ref(false)
+const showDemoAccounts = computed(
+  () => import.meta.env.VITE_SHOW_DEMO_ACCOUNTS !== 'false' && serverShowDemoAccounts.value
+)
+
+const pwdModalOpen = ref(false)
+const pwdForm = ref({ old_password: '', new_password: '', confirm_password: '' })
+const pwdMsg = ref('')
+const pwdMsgType = ref<'ok' | 'error'>('ok')
+const pwdSubmitting = ref(false)
 
 const activeTab = ref('flow')
 const projects = ref<any[]>([])
@@ -383,7 +466,7 @@ function fillAccount(u: string, p: string) {
   loginForm.value.password = p
 }
 
-async function loadProjectDevices(targetProjectId?: number) {
+async function loadProjectDevices(targetProjectId?: number): Promise<boolean> {
   const pid = targetProjectId ?? activeProjectId.value
   try {
     shellError.value = ''
@@ -395,8 +478,10 @@ async function loadProjectDevices(targetProjectId?: number) {
     // Commit projectId & deviceId atomically so child panels never mount with (newProject, oldDevice)
     activeProjectId.value = pid
     activeDeviceId.value = nextDevId
+    return true
   } catch (e: any) {
     shellError.value = `加载项目 #${pid} 设备失败 (${e.status || 'ERR'}): ${e.message}`
+    return false
   }
 }
 
@@ -424,10 +509,58 @@ async function bootstrapContext() {
 }
 
 async function onSwitchProject() {
+  const prevPid = activeProjectId.value
   const nextPid = selectedProjectId.value
   setActiveProjectId(nextPid)
   jumpFlowId.value = undefined
-  await loadProjectDevices(nextPid)
+  const ok = await loadProjectDevices(nextPid)
+  if (!ok) {
+    selectedProjectId.value = prevPid
+    setActiveProjectId(prevPid)
+  }
+}
+
+function openPwdModal() {
+  pwdForm.value = { old_password: '', new_password: '', confirm_password: '' }
+  pwdMsg.value = ''
+  pwdModalOpen.value = true
+}
+
+async function submitChangePassword() {
+  pwdMsg.value = ''
+  if (!pwdForm.value.old_password || !pwdForm.value.new_password) {
+    pwdMsgType.value = 'error'
+    pwdMsg.value = '请完整填写原密码与新密码'
+    return
+  }
+  if (pwdForm.value.new_password.length < 6) {
+    pwdMsgType.value = 'error'
+    pwdMsg.value = '新密码长度不能少于 6 位'
+    return
+  }
+  if (pwdForm.value.new_password !== pwdForm.value.confirm_password) {
+    pwdMsgType.value = 'error'
+    pwdMsg.value = '两次输入的新密码不一致'
+    return
+  }
+  pwdSubmitting.value = true
+  try {
+    const res = await apiFetch('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({
+        old_password: pwdForm.value.old_password,
+        new_password: pwdForm.value.new_password,
+      }),
+    })
+    pwdMsgType.value = 'ok'
+    pwdMsg.value = res.message || '密码修改成功，已更新会话凭证'
+    pwdForm.value = { old_password: '', new_password: '', confirm_password: '' }
+  } catch (e: any) {
+    pwdMsgType.value = 'error'
+    pwdMsg.value = `改密失败 (${e.status || 'ERR'}): ${e.message}`
+  } finally {
+    pwdSubmitting.value = false
+  }
 }
 
 async function createProject() {
@@ -482,6 +615,12 @@ async function logout() {
 }
 
 onMounted(async () => {
+  try {
+    const health = await apiFetch('/api/health')
+    serverShowDemoAccounts.value = Boolean(health?.show_demo_accounts)
+  } catch {
+    serverShowDemoAccounts.value = false
+  }
   try {
     await bootstrapContext()
   } catch {

@@ -96,6 +96,7 @@ def create_app() -> FastAPI:
             "status": "ok",
             "service": config.SERVICE_NAME,
             "version": config.SERVICE_VERSION,
+            "show_demo_accounts": bool(config.SEED_DEMO_ACCOUNTS),
         }
 
     # Single-port SPA hosting for built Vue 3 frontend

@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import List, Optional
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -42,6 +42,7 @@ class CreateUserRequest(BaseModel):
     can_download: bool = False
     can_generate: bool = True
     quota_usd: float = Field(default=1.0, ge=0.0)
+    project_ids: Optional[List[int]] = None
 
 
 class UpdatePermissionsRequest(BaseModel):
@@ -148,6 +149,13 @@ def change_password(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    cp_limit = (
+        config.AUTH_LOGIN_RATE_LIMIT
+        if config.PUBLIC_DEMO_RATE_LIMIT <= 0
+        else min(config.AUTH_LOGIN_RATE_LIMIT, config.PUBLIC_DEMO_RATE_LIMIT)
+    )
+    enforce_rate_limit(request, bucket="auth_change_password", limit_per_min=cp_limit)
+
     if not verify_password(body.old_password, user.password_hash):
         write_audit(db, request, user, "change_password_failed", "user", str(user.id), {"reason": "bad_old_password"}, 400)
         raise AppError(400, "INVALID_OLD_PASSWORD", "原密码校验失败")
@@ -187,6 +195,29 @@ def create_user(
 ):
     if db.query(User).filter(User.username == body.username).first():
         raise AppError(409, "USER_EXISTS", f"用户名 {body.username} 已存在")
+
+    # Resolve target project memberships BEFORE creating user so invalid project_ids fail atomically
+    target_project_ids: List[int] = []
+    if body.project_ids is not None:
+        seen_pids = set()
+        for pid in body.project_ids:
+            if pid in seen_pids:
+                continue
+            seen_pids.add(pid)
+            proj = db.query(Project).filter(Project.id == pid).first()
+            if not proj:
+                raise AppError(404, "PROJECT_NOT_FOUND", f"指定的项目 #{pid} 不存在")
+            target_project_ids.append(pid)
+    else:
+        header_val = (request.headers.get("X-Project-ID") or "").strip()
+        picked_proj = None
+        if header_val.isdigit() and int(header_val) > 0:
+            picked_proj = db.query(Project).filter(Project.id == int(header_val)).first()
+        if not picked_proj:
+            picked_proj = db.query(Project).order_by(Project.id.asc()).first()
+        if picked_proj:
+            target_project_ids.append(picked_proj.id)
+
     u = User(
         username=body.username,
         password_hash=hash_password(body.password),
@@ -201,13 +232,21 @@ def create_user(
     db.commit()
     db.refresh(u)
 
-    # Grant new user membership to default project #1 if it exists
-    default_proj = db.query(Project).order_by(Project.id.asc()).first()
-    if default_proj:
-        db.add(ProjectMember(project_id=default_proj.id, user_id=u.id, role_in_project="member"))
+    for pid in target_project_ids:
+        db.add(ProjectMember(project_id=pid, user_id=u.id, role_in_project="member"))
+    if target_project_ids:
         db.commit()
 
-    write_audit(db, request, admin, "user_create", "user", str(u.id), {"username": u.username, "role": u.role}, 200)
+    write_audit(
+        db,
+        request,
+        admin,
+        "user_create",
+        "user",
+        str(u.id),
+        {"username": u.username, "role": u.role, "project_ids": target_project_ids},
+        200,
+    )
     return serialize_user(u)
 
 
@@ -340,6 +379,62 @@ def create_project(
         "owner_id": p.owner_id,
         "created_at": p.created_at.isoformat() if p.created_at else None,
     }
+
+
+@router.get("/projects/{project_id}/members")
+def list_project_members(
+    project_id: int,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    proj = db.query(Project).filter(Project.id == project_id).first()
+    if not proj:
+        raise AppError(404, "PROJECT_NOT_FOUND", "项目不存在")
+    members = (
+        db.query(ProjectMember)
+        .filter(ProjectMember.project_id == project_id)
+        .order_by(ProjectMember.id.asc())
+        .all()
+    )
+    member_user_ids = {m.user_id for m in members}
+    if proj.owner_id:
+        member_user_ids.add(proj.owner_id)
+    users_by_id = (
+        {u.id: u for u in db.query(User).filter(User.id.in_(member_user_ids)).all()}
+        if member_user_ids
+        else {}
+    )
+    items = []
+    seen = set()
+    for m in members:
+        u = users_by_id.get(m.user_id)
+        if not u:
+            continue
+        seen.add(u.id)
+        items.append(
+            {
+                "user_id": u.id,
+                "username": u.username,
+                "role": u.role,
+                "active": u.active,
+                "role_in_project": m.role_in_project,
+                "is_owner": u.id == proj.owner_id,
+            }
+        )
+    if proj.owner_id and proj.owner_id not in seen and proj.owner_id in users_by_id:
+        u = users_by_id[proj.owner_id]
+        items.insert(
+            0,
+            {
+                "user_id": u.id,
+                "username": u.username,
+                "role": u.role,
+                "active": u.active,
+                "role_in_project": "owner",
+                "is_owner": True,
+            },
+        )
+    return {"project_id": project_id, "items": items}
 
 
 @router.post("/projects/{project_id}/members")
