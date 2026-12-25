@@ -127,7 +127,10 @@ async def create_template(
     if "multipart/form-data" in ct:
         form = await request.form()
         if form.get("project_id"):
-            explicit_pid = int(str(form.get("project_id")))
+            try:
+                explicit_pid = int(str(form.get("project_id")))
+            except ValueError:
+                raise AppError(400, "INVALID_PROJECT_ID", "表单参数 project_id 必须为整数")
         upload = form.get("file")
         if upload is None or not hasattr(upload, "read"):
             raise AppError(422, "MISSING_TEMPLATE", "请上传 JSON/YAML 模板文件")

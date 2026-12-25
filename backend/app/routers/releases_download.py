@@ -298,7 +298,14 @@ def download_release_package(
         raise AppError(404, "PACKAGE_FILE_MISSING", "发布包文件缺失")
 
     if task_id is not None:
-        task = db.query(DownloadTask).filter(DownloadTask.id == task_id, DownloadTask.release_id == rel.id).first()
+        task_q = db.query(DownloadTask).filter(
+            DownloadTask.id == task_id,
+            DownloadTask.release_id == rel.id,
+            DownloadTask.project_id == rel.project_id,
+        )
+        if user.role != "B":
+            task_q = task_q.filter(DownloadTask.created_by == user.id)
+        task = task_q.first()
         if task and task.status in ("CREATED", "PACKAGE_READY"):
             _apply_download_event(
                 db=db,

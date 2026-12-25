@@ -206,7 +206,8 @@ def assert_project_scope(db: Session, user: User, resource_project_id: int, acti
 def _is_forbidden_ip(ip_str: str) -> bool:
     ip = ipaddress.ip_address(ip_str)
     return (
-        ip.is_private
+        (not ip.is_global)
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast

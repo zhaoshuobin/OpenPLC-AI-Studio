@@ -1,4 +1,5 @@
 import json
+import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
@@ -124,7 +125,9 @@ async def review_micropython_artifact(
     )
 
     byok = byok or {}
-    use_real_llm = bool(byok.get("api_key")) or (provider == "openai_compatible")
+    use_real_llm = bool(byok.get("api_key")) or (
+        (provider == "openai_compatible" or provider is None) and bool(os.getenv("LLM_API_KEY", "").strip())
+    )
     reviewer_mode = "rule_ast_mock"
     logic_alignment = rule_summary
 

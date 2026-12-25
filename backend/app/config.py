@@ -40,9 +40,6 @@ CORS_ALLOW_ORIGINS = [o.strip() for o in _raw_origins.split(",") if o.strip() an
 
 PUBLIC_DEMO_RATE_LIMIT = int(os.getenv("PUBLIC_DEMO_RATE_LIMIT", "60"))
 
-RAG_EMBEDDING_MODE = os.getenv("RAG_EMBEDDING_MODE", "local").strip().lower()
-RAG_EMBEDDING_MODEL = os.getenv("RAG_EMBEDDING_MODEL", "text-embedding-3-small").strip()
-
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR / "data"))).resolve()
 DB_PATH = DATA_DIR / "openplc.db"
 FILES_DIR = DATA_DIR / "files"

@@ -413,10 +413,19 @@ if __name__ == "__main__":
     return main_py, config_obj, io_binding
 
 
-class MicroPythonSafetyVisitor(ast.NodeVisitor):
-    """Real AST security, import whitelist, and hardware Pin() whitelist validator."""
+ALLOWED_PIN_CONSTS: Set[str] = {
+    "IN",
+    "OUT",
+    "PULL_UP",
+    "PULL_DOWN",
+    "OPEN_DRAIN",
+}
 
-    def __init__(self, allowed_pins: Set[str]):
+
+class MicroPythonSafetyVisitor(ast.NodeVisitor):
+    """Real AST security, import whitelist, anti-aliasing, and hardware Pin() whitelist validator."""
+
+    def __init__(self, tree: ast.AST, allowed_pins: Set[str]):
         self.allowed_pins = allowed_pins
         self.errors: List[Dict[str, str]] = []
         self.warnings: List[str] = []
@@ -427,6 +436,18 @@ class MicroPythonSafetyVisitor(ast.NodeVisitor):
         self.has_while_true = False
         self.has_sleep_in_loop = False
         self.has_try_except = False
+
+        # Pre-compute AST node IDs used strictly as direct Call.func or allowed Attribute.value
+        self.direct_call_func_ids: Set[int] = set()
+        self.attr_value_ids: Set[int] = set()
+        self.pin_const_attr_val_ids: Set[int] = set()
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call):
+                self.direct_call_func_ids.add(id(n.func))
+            elif isinstance(n, ast.Attribute):
+                self.attr_value_ids.add(id(n.value))
+                if n.attr in ALLOWED_PIN_CONSTS:
+                    self.pin_const_attr_val_ids.add(id(n.value))
 
     def visit_Import(self, node: ast.Import):
         for alias in node.names:
@@ -480,12 +501,45 @@ class MicroPythonSafetyVisitor(ast.NodeVisitor):
             self.errors.append(
                 {"rule": "FORBIDDEN_API", "message": f"第 {node.lineno} 行禁止访问受限属性 `{node.attr}`"}
             )
+        # Strictly enforce ALLOWED_MACHINE_ATTRS on `machine.<attr>` access (blocks machine.reset/deepsleep/etc.)
+        if isinstance(node.value, ast.Name) and node.value.id in self.machine_aliases:
+            if node.attr not in ALLOWED_MACHINE_ATTRS:
+                self.errors.append(
+                    {
+                        "rule": "FORBIDDEN_API",
+                        "message": f"第 {node.lineno} 行禁止访问受限 machine 属性 `{node.attr}`（仅允许: {sorted(ALLOWED_MACHINE_ATTRS)}）",
+                    }
+                )
+            elif node.attr == "Pin":
+                if id(node) not in self.direct_call_func_ids and id(node) not in self.pin_const_attr_val_ids:
+                    self.errors.append(
+                        {
+                            "rule": "PIN_WHITELIST",
+                            "message": f"第 {node.lineno} 行禁止将 `{node.value.id}.Pin` 赋值给变量或间接引用，必须直接调用",
+                        }
+                    )
         self.generic_visit(node)
 
     def visit_Name(self, node: ast.Name):
-        if node.id in FORBIDDEN_ATTR_NAMES:
+        # Block ANY reference (including aliasing like `e = eval`, `imp = __import__`) to forbidden names
+        if node.id in FORBIDDEN_ATTR_NAMES or node.id in FORBIDDEN_CALL_NAMES:
             self.errors.append(
                 {"rule": "FORBIDDEN_API", "message": f"第 {node.lineno} 行禁止引用受限标识符 `{node.id}`"}
+            )
+        # `open` may ONLY appear as a direct Call.func (blocks `op = open; op(...)`)
+        elif node.id == "open" and id(node) not in self.direct_call_func_ids:
+            self.errors.append(
+                {"rule": "PATH_SAFETY", "message": f"第 {node.lineno} 行禁止将 `open` 赋值给变量或间接引用"}
+            )
+        # `Pin` may ONLY appear as a direct Call.func or `Pin.<CONST>` (blocks `P = Pin; P(99)`)
+        elif node.id in self.pin_aliases and id(node) not in self.direct_call_func_ids and id(node) not in self.pin_const_attr_val_ids:
+            self.errors.append(
+                {"rule": "PIN_WHITELIST", "message": f"第 {node.lineno} 行禁止将 `{node.id}` 赋值给变量或间接引用，必须直接调用"}
+            )
+        # `machine` module may ONLY appear as direct Attribute.value (blocks `m2 = machine; m2.reset()`)
+        elif node.id in self.machine_aliases and id(node) not in self.attr_value_ids:
+            self.errors.append(
+                {"rule": "FORBIDDEN_API", "message": f"第 {node.lineno} 行禁止将 `{node.id}` 模块重绑定为其他变量"}
             )
         self.generic_visit(node)
 
@@ -613,7 +667,7 @@ def validate_micropython_code(
     has_try_except = False
 
     if tree is not None:
-        visitor = MicroPythonSafetyVisitor(allowed_pins)
+        visitor = MicroPythonSafetyVisitor(tree, allowed_pins)
         visitor.visit(tree)
         errors.extend(visitor.errors)
         warnings.extend(visitor.warnings)

@@ -30,6 +30,7 @@ def test_fix01_block_server_key_exfiltration_and_ssrf(client: TestClient, monkey
         "https://localhost:8000/v1",
         "https://127.0.0.1/v1",
         "https://169.254.169.254/latest/meta-data",
+        "https://100.64.0.1/v1",
         "https://10.0.0.1/v1",
         "https://192.168.1.1/v1",
         "https://[::1]/v1",

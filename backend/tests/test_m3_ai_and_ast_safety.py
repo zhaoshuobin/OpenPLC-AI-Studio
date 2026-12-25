@@ -82,6 +82,20 @@ while True:
     assert rep_huge["passed"] is False
     assert any(e["rule"] == "RESOURCE_LIMIT" for e in rep_huge["errors"])
 
+    # 11. Round-2 Red-Team AST Aliasing & Attribute Escape Payloads (all 7 MUST fail)
+    escape_payloads = {
+        "alias_eval": 'e = eval\ne("1+1")\n',
+        "alias_import": 'imp = __import__\nimp("os")\n',
+        "alias_open": 'op = open\nf = op("boot.py", "w")\n',
+        "alias_pin": "from machine import Pin\nP = Pin\np = P(99, Pin.OUT)\n",
+        "attr_pin_alias": "import machine\nfn = machine.Pin\np = fn(99)\n",
+        "machine_reset": "import machine\nmachine.reset()\n",
+        "machine_rebind": "import machine\nm2 = machine\nm2.deepsleep()\n",
+    }
+    for label, payload in escape_payloads.items():
+        r_esc = validate_micropython_code(payload, empty_binding, DEFAULT_CAPABILITY)
+        assert r_esc["passed"] is False, f"AST escape payload `{label}` was NOT blocked! report={r_esc}"
+
 
 def test_fix09_real_llm_upstream_error_no_silent_mock_charge(client: TestClient, monkeypatch):
     """P0-FAKE-02: Real provider failure must return 502 with cost_usd=0.0, NEVER silently mock & charge real price."""
@@ -343,4 +357,44 @@ def test_rag_version_reindex_manual_review_project_membership_and_session_delete
     sid = s_res["session_id"]
     assert client.delete(f"/api/agent/sessions/{sid}", headers=ha).status_code == 200
     assert client.get(f"/api/agent/sessions/{sid}/messages", headers=ha).status_code == 404
+
+
+def test_round2_default_provider_none_triggers_real_ai_review(client: TestClient, monkeypatch):
+    """Round-2 FIX-13: When LLM_API_KEY env var is set and provider is omitted (None), AI code review MUST use real LLM."""
+    hb = login_bearer_headers(client, "admin", "admin123")
+    monkeypatch.setenv("LLM_API_KEY", "sk-test-default-provider-none-123")
+
+    valid_payload = {
+        "main_py": (
+            "import time\nfrom machine import Pin, ADC, PWM\n"
+            "adc = ADC(Pin(1))\nestop = Pin(4, Pin.IN, Pin.PULL_UP)\n"
+            "heater = Pin(12, Pin.OUT)\nfan = PWM(Pin(16), freq=1000)\n"
+            "while True:\n    try:\n        if estop.value() == 0:\n            heater.value(0)\n"
+            "    except Exception:\n        heater.value(0)\n    time.sleep_ms(500)\n"
+        ),
+        "config": {"sampling_ms": 500},
+        "io_binding": {"board": "AI-PLC-S3-V2", "capability_version": "cap-2.1.0", "bindings": [{"name": "heater", "pin": "GPIO12"}]},
+        "design_notes": "ok",
+    }
+    rev_payload = {"score_delta": 0, "logic_alignment": "默认 provider=None 也真实触发了 AI 评审", "risks": [], "suggestions": ["LGTM"]}
+    calls = {"n": 0}
+
+    async def fake_post(self, url, **kwargs):
+        calls["n"] += 1
+        body = valid_payload if calls["n"] == 1 else rev_payload
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(body)}}], "usage": {"prompt_tokens": 30, "completion_tokens": 20}})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+
+    flow = client.post("/api/flows", headers=hb, json={"name": "默认Provider审查测试", "device_id": 1}).json()
+    conf = client.post(f"/api/flows/{flow['id']}/confirm", headers=hb).json()
+    gen = client.post(
+        "/api/code/generate",
+        headers=hb,
+        json={"flow_id": flow["id"], "snapshot_hash": conf["snapshot"]["snapshot_hash"], "device_id": 1},
+    )
+    assert gen.status_code == 200, gen.text
+    assert calls["n"] == 2
+    assert gen.json()["ai_review_report"]["reviewer_mode"] == "ast_plus_real_api"
+
 
