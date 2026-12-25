@@ -1,9 +1,16 @@
 # ==============================================================================
-# OpenPLC-AI-Studio Backend Runtime Dockerfile (M1-M3 Backend Milestone)
-# Note: Multi-stage Vue 3 frontend build stage will be enabled in M4.
+# OpenPLC-AI-Studio Multi-Stage Dockerfile (Full-Stack Single-Port Container)
+# Stage 1: Build Vue 3 Industrial SaaS Frontend
+# Stage 2: Lightweight Python 3.11 FastAPI + SQLite WAL Runtime
 # ==============================================================================
-FROM python:3.11-slim AS runtime
+FROM node:20-alpine AS frontend-builder
+WORKDIR /build/frontend
+COPY frontend/package*.json ./
+RUN npm ci --no-audit --no-fund
+COPY frontend/ ./
+RUN npm run build
 
+FROM python:3.11-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DATA_DIR=/app/backend/data \
@@ -15,8 +22,9 @@ COPY backend/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/ ./
-RUN mkdir -p /app/backend/data/files /app/backend/data/releases
+COPY --from=frontend-builder /build/frontend/dist /app/frontend/dist
 
+RUN mkdir -p /app/backend/data/files /app/backend/data/releases
 EXPOSE 8000
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
