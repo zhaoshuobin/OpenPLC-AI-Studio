@@ -6,9 +6,10 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app import config
@@ -244,6 +245,14 @@ def create_release(
     }
 
 
+def _can_access_release(db: Session, user: User, rel: ReleasePackage) -> bool:
+    """Admin B sees all project releases; Role A sees own releases AND releases built from own CodeArtifact."""
+    if user.role == "B" or rel.created_by == user.id:
+        return True
+    art = db.query(CodeArtifact).filter(CodeArtifact.id == rel.code_artifact_id).first()
+    return bool(art and art.created_by == user.id)
+
+
 @router.get("/releases")
 def list_releases(
     request: Request,
@@ -254,7 +263,21 @@ def list_releases(
     pid = resolve_project_id(db, user, request, project_id)
     q = db.query(ReleasePackage).filter(ReleasePackage.project_id == pid)
     if user.role != "B":
-        q = q.filter(ReleasePackage.created_by == user.id)
+        owned_art_ids = [
+            r[0]
+            for r in db.query(CodeArtifact.id)
+            .filter(CodeArtifact.project_id == pid, CodeArtifact.created_by == user.id)
+            .all()
+        ]
+        if owned_art_ids:
+            q = q.filter(
+                or_(
+                    ReleasePackage.created_by == user.id,
+                    ReleasePackage.code_artifact_id.in_(owned_art_ids),
+                )
+            )
+        else:
+            q = q.filter(ReleasePackage.created_by == user.id)
     rows = q.order_by(ReleasePackage.id.desc()).all()
     return {
         "items": [
@@ -290,7 +313,7 @@ def download_release_package(
     if not rel:
         raise AppError(404, "RELEASE_NOT_FOUND", "发布包不存在")
     assert_project_scope(db, user, rel.project_id, pid)
-    if user.role != "B" and rel.created_by != user.id:
+    if not _can_access_release(db, user, rel):
         raise AppError(403, "FORBIDDEN", "无权拉取其他用户的发布包")
 
     p = Path(rel.zip_path)
@@ -370,7 +393,7 @@ def create_download_task(
     if not rel:
         raise AppError(404, "RELEASE_NOT_FOUND", "发布包不存在")
     assert_project_scope(db, user, rel.project_id, pid)
-    if user.role != "B" and rel.created_by != user.id:
+    if not _can_access_release(db, user, rel):
         raise AppError(403, "FORBIDDEN", "无权为其他用户的发布包创建下发任务")
 
     device = db.query(Device).filter(Device.id == body.device_id).first()
@@ -503,6 +526,20 @@ def _apply_download_event(
                 "OFFSET_MISMATCH",
                 f"续传偏移不一致：上报 offset={offset} != 服务端已确认偏移 {task.confirmed_offset}",
             )
+        # If disconnected after DATA but before ACK, bump attempt_id while preserving confirmed_offset & last_seq
+        # so client can re-transmit DATA(seq=last_seq+1) cleanly without allowing old-attempt ACK replay.
+        dangling_data = (
+            db.query(DownloadEvent)
+            .filter(
+                DownloadEvent.task_id == task.id,
+                DownloadEvent.attempt_id == task.attempt_id,
+                DownloadEvent.event_type == "DATA",
+                DownloadEvent.seq > task.last_seq,
+            )
+            .first()
+        )
+        if dangling_data:
+            task.attempt_id += 1
         task.status = "TRANSFERRING"
 
     elif etype == "DATA":
@@ -747,7 +784,7 @@ def simulate_device_deploy(
     if not rel:
         raise AppError(404, "RELEASE_NOT_FOUND", "发布包不存在")
     assert_project_scope(db, user, rel.project_id, pid)
-    if user.role != "B" and rel.created_by != user.id:
+    if not _can_access_release(db, user, rel):
         raise AppError(403, "FORBIDDEN", "无权模拟下发其他用户的发布包")
 
     device = db.query(Device).filter(Device.id == body.device_id).first()
@@ -873,7 +910,7 @@ def report_run_logs(
 def get_run_logs(
     request: Request,
     device_id: int = 1,
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=500),
     project_id: Optional[int] = None,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),

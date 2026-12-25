@@ -3,14 +3,28 @@ import json
 import re
 from typing import Any, Dict, List, Tuple
 
+from app.exceptions import AppError
+
+
+def _safe_mermaid_id(raw_id: Any, fallback: str = "n") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", str(raw_id or fallback))
+    cleaned = cleaned.strip("_") or fallback
+    if not cleaned[0].isalpha() and cleaned[0] != "_":
+        cleaned = f"n_{cleaned}"
+    return cleaned
+
+
+def _safe_mermaid_text(raw_text: Any) -> str:
+    return re.sub(r"[\r\n]+", " ", str(raw_text or "")).replace('"', "'").strip()
+
 
 def nodes_edges_to_mermaid(nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]]) -> str:
     lines = ["flowchart TD"]
     for n in nodes:
-        nid = str(n.get("id", "n")).replace("-", "_")
-        label = str(n.get("label", nid)).replace('"', "'")
+        nid = _safe_mermaid_id(n.get("id", "n"))
+        label = _safe_mermaid_text(n.get("label", nid))
         data = n.get("data") or {}
-        pin = data.get("pin")
+        pin = _safe_mermaid_text(data.get("pin")) if data.get("pin") else ""
         period = data.get("sampling_ms")
         extra = []
         if pin:
@@ -29,9 +43,9 @@ def nodes_edges_to_mermaid(nodes: List[Dict[str, Any]], edges: List[Dict[str, An
             lines.append(f'    {nid}["{display}"]')
 
     for e in edges:
-        src = str(e.get("source", "")).replace("-", "_")
-        tgt = str(e.get("target", "")).replace("-", "_")
-        elabel = str(e.get("label", "") or "").replace('"', "'")
+        src = _safe_mermaid_id(e.get("source", ""))
+        tgt = _safe_mermaid_id(e.get("target", ""))
+        elabel = _safe_mermaid_text(e.get("label", ""))
         if elabel:
             lines.append(f'    {src} -->|"{elabel}"| {tgt}')
         else:
@@ -71,7 +85,16 @@ def _extract_thresholds(control_target: str) -> Tuple[float, float]:
 def build_draft_flow_from_answers(answers: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]:
     """Dynamically construct PLC flowchart nodes & edges from questionnaire answers."""
     board = str(answers.get("board_type", "AI-PLC-S3-V2"))
-    sampling_ms = max(50, int(answers.get("sampling_ms", 1000) or 1000))
+    raw_sampling = answers.get("sampling_ms", 1000)
+    if raw_sampling is None or raw_sampling == "":
+        sampling_ms = 1000
+    else:
+        if isinstance(raw_sampling, bool):
+            raise AppError(422, "INVALID_SAMPLING_MS", "参数 sampling_ms 必须为正整数")
+        try:
+            sampling_ms = max(50, int(raw_sampling))
+        except (TypeError, ValueError):
+            raise AppError(422, "INVALID_SAMPLING_MS", f"参数 sampling_ms 非法: `{raw_sampling}`，必须为整数")
     control_target = str(answers.get("control_target", "温度低于 45°C 加热，高于 55°C 关闭加热并启动散热"))
     exception_policy = str(answers.get("exception_policy", "立即切断所有继电器并上报报警日志"))
     peripherals = answers.get("peripherals") or []

@@ -270,7 +270,16 @@ def test_b1_06_code_review_rate_limit_and_terminal_status_lock(
     ans_id = client.post(
         f"/api/questionnaires/{tpl_id}/answers",
         headers=hb,
-        json={"answers": {"board_type": "AI-PLC-S3-V2", "sampling_ms": 500}},
+        json={
+            "answers": {
+                "board_type": "AI-PLC-S3-V2 (ESP32-S3)",
+                "peripherals": ["NTC温度传感器(ADC)", "加热继电器(DO)", "急停按钮(DI)"],
+                "pin_mapping": "ADC=GPIO1, HEATER_RELAY=GPIO12, ESTOP=GPIO4, FAN_PWM=GPIO16",
+                "sampling_ms": 500,
+                "control_target": "温度低于 45°C 加热，高于 55°C 关闭加热",
+                "exception_policy": "立即切断所有继电器并上报报警日志",
+            }
+        },
     ).json()["id"]
     flow = client.post("/api/flows", headers=hb, json={"answer_id": ans_id, "name": "B1-06 Flow"}).json()
     snap_hash = client.post(f"/api/flows/{flow['id']}/confirm", headers=hb).json()["snapshot"]["snapshot_hash"]

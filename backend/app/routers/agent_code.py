@@ -568,8 +568,12 @@ async def generate_code(
         f"相关知识库约束:\n{rag_ctx}"
     )
 
+    real_key = config.get_default_real_provider_key()
+    is_real_provider = (body.provider is None) or (
+        body.provider in config.LLM_PROVIDERS and config.LLM_PROVIDERS[body.provider].get("type") == "openai_compatible"
+    )
     use_real_mode = bool(byok.get("api_key")) or (
-        (body.provider == "openai_compatible" or body.provider is None) and bool(os.getenv("LLM_API_KEY", "").strip())
+        is_real_provider and bool(config.get_provider_api_key(body.provider or real_key))
     )
 
     try:
@@ -609,6 +613,7 @@ async def generate_code(
 
     final_code, config_obj, io_binding, design_notes = _unpack_generation(raw_out)
     report = validate_micropython_code(final_code, io_binding, capability)
+    calls_used = [call]
 
     # Bounded 1-shot auto-repair retry when real LLM fails strict AST / Pin validation
     if not report["passed"] and use_real_mode and mode in ("real_api", "byok_real_api"):
@@ -637,6 +642,7 @@ async def generate_code(
             json_mode=True,
             allow_fallback=False,
         )
+        calls_used.append(call_repair)
         call = call_repair
         final_code, config_obj, io_binding, design_notes = _unpack_generation(repaired_out)
         report = validate_micropython_code(final_code, io_binding, capability)
@@ -701,10 +707,10 @@ async def generate_code(
     out = serialize_artifact(artifact)
     out["execution_mode"] = mode
     out["usage"] = {
-        "prompt_tokens": call.prompt_tokens,
-        "completion_tokens": call.completion_tokens,
-        "total_tokens": call.total_tokens,
-        "cost_usd": call.cost_usd,
+        "prompt_tokens": sum(c.prompt_tokens for c in calls_used),
+        "completion_tokens": sum(c.completion_tokens for c in calls_used),
+        "total_tokens": sum(c.total_tokens for c in calls_used),
+        "cost_usd": round(sum(c.cost_usd for c in calls_used), 6),
     }
     return out
 

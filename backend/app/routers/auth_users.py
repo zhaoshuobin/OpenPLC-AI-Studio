@@ -29,6 +29,11 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class ChangePasswordRequest(BaseModel):
+    old_password: str
+    new_password: str = Field(..., min_length=6, max_length=64)
+
+
 class CreateUserRequest(BaseModel):
     username: str = Field(..., min_length=2, max_length=64)
     password: str = Field(..., min_length=4, max_length=64)
@@ -133,6 +138,33 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)):
         200,
     )
     return {"message": "已安全退出登录并清除会话 Cookie", "token_revoked": revoked}
+
+
+@router.post("/auth/change-password")
+def change_password(
+    body: ChangePasswordRequest,
+    request: Request,
+    response: Response,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not verify_password(body.old_password, user.password_hash):
+        write_audit(db, request, user, "change_password_failed", "user", str(user.id), {"reason": "bad_old_password"}, 400)
+        raise AppError(400, "INVALID_OLD_PASSWORD", "原密码校验失败")
+
+    user.password_hash = hash_password(body.new_password)
+    user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
+    db.commit()
+    db.refresh(user)
+
+    new_token = create_access_token(user)
+    set_session_cookie(response, new_token)
+    write_audit(db, request, user, "change_password", "user", str(user.id), {"token_version": user.token_version}, 200)
+    return {
+        "message": "密码修改成功，旧会话已吊销并签发新凭证",
+        "access_token": new_token,
+        "token_type": "bearer",
+    }
 
 
 @router.get("/me")
@@ -336,3 +368,29 @@ def add_project_member(
     db.commit()
     write_audit(db, request, admin, "project_member_add", "project", str(project_id), {"user_id": body.user_id}, 200)
     return {"project_id": project_id, "user_id": body.user_id, "role_in_project": body.role_in_project}
+
+
+@router.delete("/projects/{project_id}/members/{user_id}")
+def remove_project_member(
+    project_id: int,
+    user_id: int,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    proj = db.query(Project).filter(Project.id == project_id).first()
+    if not proj:
+        raise AppError(404, "PROJECT_NOT_FOUND", "项目不存在")
+    if proj.owner_id == user_id:
+        raise AppError(400, "CANNOT_REMOVE_OWNER", "无法移除项目所有者，请先转移项目归属")
+    membership = (
+        db.query(ProjectMember)
+        .filter(ProjectMember.project_id == project_id, ProjectMember.user_id == user_id)
+        .first()
+    )
+    if not membership:
+        raise AppError(404, "MEMBER_NOT_FOUND", "该用户不是此项目的成员")
+    db.delete(membership)
+    db.commit()
+    write_audit(db, request, admin, "project_member_remove", "project", str(project_id), {"user_id": user_id}, 200)
+    return {"removed": True, "project_id": project_id, "user_id": user_id}

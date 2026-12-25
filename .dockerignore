@@ -4,7 +4,10 @@
 
 # Local secrets & environment files (keep .env.example)
 .env
+**/.env
+backend/.env
 .env.*
+**/.env.*
 !.env.example
 
 # Python virtualenvs, caches & runtime data

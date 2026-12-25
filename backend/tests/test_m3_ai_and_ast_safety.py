@@ -307,11 +307,13 @@ def test_fix14_dynamic_questionnaire_to_flowchart_and_business_boundaries(client
     assert summary["scope"] == "self" and summary["total_calls"] == 1 and summary["total_cost_usd"] > 0
     assert len(chart["by_model"]["labels"]) == 1
 
-    # 4. Ring log truncation (max 500) + sensitive log redaction
+    # 4. Ring log truncation (max 500) + sensitive log redaction + limit<=500 guard
     batch = [{"level": "INFO", "message": f"line {i} password=secret_{i} sk-leak123456789"} for i in range(520)]
     assert client.post("/api/run-logs", headers=hb, json={"device_id": 1, "logs": batch}).status_code == 200
-    logs = client.get("/api/run-logs", headers=hb, params={"device_id": 1, "limit": 600}).json()["items"]
+    assert client.get("/api/run-logs", headers=hb, params={"device_id": 1, "limit": 600}).status_code == 422
+    logs = client.get("/api/run-logs", headers=hb, params={"device_id": 1, "limit": 500}).json()["items"]
     assert len(logs) == config.RING_LOG_LIMIT
+    assert "line 20 " in logs[0]["message"] and "line 519 " in logs[-1]["message"]
     assert all("sk-leak123456789" not in row["message"] and "secret_" not in row["message"] for row in logs)
 
 

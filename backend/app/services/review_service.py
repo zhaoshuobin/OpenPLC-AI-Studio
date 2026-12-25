@@ -1,9 +1,9 @@
 import json
-import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
+from app import config
 from app.models import User
 from app.services.llm_service import invoke_llm, parse_structured_llm_json
 
@@ -125,13 +125,18 @@ async def review_micropython_artifact(
     )
 
     byok = byok or {}
+    real_key = config.get_default_real_provider_key()
+    is_real_provider = (provider is None) or (
+        provider in config.LLM_PROVIDERS and config.LLM_PROVIDERS[provider].get("type") == "openai_compatible"
+    )
+    target_real_provider = (provider if (provider and is_real_provider) else real_key)
     use_real_llm = bool(byok.get("api_key")) or (
-        (provider == "openai_compatible" or provider is None) and bool(os.getenv("LLM_API_KEY", "").strip())
+        is_real_provider and bool(config.get_provider_api_key(target_real_provider))
     )
     reviewer_mode = "rule_ast_mock"
     logic_alignment = rule_summary
 
-    if use_real_llm:
+    if use_real_llm and target_real_provider:
         sys_prompt = (
             "你是工业 PLC MicroPython 代码安全评审专家。请对比冻结流程图与生成的 MicroPython 代码，"
             "严格输出 JSON：{\"score_delta\": int(-20..5), \"logic_alignment\": \"...\", "
@@ -151,7 +156,7 @@ async def review_micropython_artifact(
                 db=db,
                 project_id=project_id,
                 user=user,
-                provider=provider or "openai_compatible",
+                provider=target_real_provider,
                 model=model,
                 purpose="code_review",
                 system_prompt=sys_prompt,

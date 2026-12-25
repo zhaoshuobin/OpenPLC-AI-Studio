@@ -263,6 +263,8 @@ def validate_safe_external_url(url: str) -> str:
         raise AppError(400, "UNSAFE_BASE_URL", "禁止将 X-LLM-Base-URL 指向本机或内网域名")
     if parsed.username or parsed.password:
         raise AppError(400, "UNSAFE_BASE_URL", "X-LLM-Base-URL 禁止包含嵌入凭据")
+    if parsed.query or parsed.fragment:
+        raise AppError(400, "UNSAFE_BASE_URL", "X-LLM-Base-URL 禁止包含查询参数 (?...) 或锚点片段 (#...)")
 
     # Direct IP literal check
     try:

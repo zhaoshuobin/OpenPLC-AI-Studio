@@ -182,8 +182,8 @@ async def invoke_llm(
     - Never pairs user-supplied byok_base with server LLM_API_KEY.
     - Disables HTTP redirects to prevent SSRF bypasses.
     - Never silently swallows upstream errors while charging real token prices.
+    - BYOK calls bypass platform user.quota_usd gate and record cost_usd = 0.0 on platform ledger.
     """
-    check_user_quota(db, user)
     byok = byok or {}
     byok_key = byok.get("api_key", "").strip()
     byok_base = byok.get("base_url", "").strip().rstrip("/")
@@ -196,12 +196,18 @@ async def invoke_llm(
             "安全拦截：禁止在未提供自定义 X-LLM-API-Key 时覆盖 X-LLM-Base-URL",
         )
 
+    # Platform quota only restricts platform-funded calls; BYOK uses caller's own key (cost_usd=0.0)
+    if not byok_key:
+        check_user_quota(db, user)
+
+    real_key = config.get_default_real_provider_key()
+    mock_key = config.get_default_mock_provider_key()
+
     if not provider or provider not in config.LLM_PROVIDERS:
-        env_key = os.getenv("LLM_API_KEY", "").strip()
-        if (byok_key or env_key) and "openai_compatible" in config.LLM_PROVIDERS:
-            provider = "openai_compatible"
+        if (byok_key or config.get_provider_api_key(real_key)) and real_key:
+            provider = real_key
         else:
-            provider = "mock_plc"
+            provider = mock_key
 
     cfg = config.LLM_PROVIDERS[provider]
     chosen_model = byok_model or model or cfg["default_model"]
@@ -217,7 +223,7 @@ async def invoke_llm(
             api_key = byok_key
             base_url = byok_base or cfg["base_url"]
         else:
-            api_key = os.getenv(cfg["api_key_env"], "").strip()
+            api_key = config.get_provider_api_key(provider)
             base_url = cfg["base_url"]
 
         if not api_key:
@@ -231,7 +237,7 @@ async def invoke_llm(
             raise AppError(
                 400,
                 "LLM_KEY_NOT_CONFIGURED",
-                "未配置真实模型 API Key，请提供 X-LLM-API-Key（BYOK）或切换至 mock_plc 离线模式",
+                "未配置真实模型 API Key，请提供 X-LLM-API-Key（BYOK）或切换至离线 Mock 模式",
             )
 
         payload: Dict[str, Any] = {
@@ -258,7 +264,18 @@ async def invoke_llm(
                     p_tok = int(usage.get("prompt_tokens") or estimate_tokens(prompt_chars))
                     c_tok = int(usage.get("completion_tokens") or estimate_tokens(content))
                     mode = "byok_real_api" if byok_key else "real_api"
-                    call = record_llm_call(db, project_id, user, provider, chosen_model, purpose, p_tok, c_tok, "success")
+                    call = record_llm_call(
+                        db,
+                        project_id,
+                        user,
+                        provider,
+                        chosen_model,
+                        purpose,
+                        p_tok,
+                        c_tok,
+                        status="byok_success" if byok_key else "success",
+                        zero_cost=bool(byok_key),
+                    )
                     return content, call, mode
                 upstream_err = f"上游返回 HTTP {resp.status_code}: {redact_sensitive(resp.text[:240])}"
         except httpx.TimeoutException:
@@ -530,6 +547,15 @@ def _collect_binding_counts(tree: ast.AST) -> Dict[str, int]:
                 _walk_target_names(t, names)
             for name in names:
                 bump(name)
+        elif hasattr(ast, "MatchAs") and isinstance(n, ast.MatchAs):
+            if n.name:
+                bump(n.name)
+        elif hasattr(ast, "MatchStar") and isinstance(n, ast.MatchStar):
+            if n.name:
+                bump(n.name)
+        elif hasattr(ast, "MatchMapping") and isinstance(n, ast.MatchMapping):
+            if n.rest:
+                bump(n.rest)
     return counts
 
 
@@ -872,10 +898,34 @@ class MicroPythonSafetyVisitor(ast.NodeVisitor):
                     if kw.arg in ("pin", "id"):
                         first_pin = kw.value
                 if first_pin is not None and not self._is_pin_call_node(first_pin):
-                    # Direct integer pin passed to ADC(99) / PWM(99) must pass whitelist
-                    resolved = self._resolve_int(first_pin)
-                    if resolved is not None or isinstance(first_pin, ast.Constant):
-                        self._check_pin_number(node.lineno, resolved, f"{periph_kind}()")
+                    if isinstance(first_pin, ast.Constant):
+                        self._check_pin_number(node.lineno, self._resolve_int(first_pin), f"{periph_kind}()")
+                    elif isinstance(first_pin, ast.Name):
+                        # Simple variable (e.g. `p = Pin(1); ADC(p)`) is allowed unless it is a module int constant
+                        if first_pin.id in self.int_constants:
+                            self._check_pin_number(node.lineno, self.int_constants[first_pin.id], f"{periph_kind}()")
+                    else:
+                        # Reject arbitrary dynamic expressions such as ADC(1 + 98) or PWM(int("99"))
+                        self._check_pin_number(node.lineno, None, f"{periph_kind}()")
+
+        # Intercept ANY `.init(...)` call passing peripheral pin kwargs or **kwargs (blocks `u = UART(1); u.init(tx=99, rx=98)`)
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "init":
+            if self._has_unpacking(node):
+                self.errors.append(
+                    {
+                        "rule": "PIN_WHITELIST",
+                        "message": f"第 {node.lineno} 行 `{name}()` 禁止使用 *args / **kwargs 动态传参",
+                    }
+                )
+            else:
+                for kw in node.keywords:
+                    if kw.arg in PERIPH_PIN_KWARGS:
+                        if not self._is_pin_call_node(kw.value):
+                            self._check_pin_number(
+                                node.lineno,
+                                self._resolve_int(kw.value),
+                                f"{name}({kw.arg}=...)",
+                            )
 
         self.generic_visit(node)
 

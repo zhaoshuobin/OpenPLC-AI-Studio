@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 from urllib.parse import quote
-from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -141,6 +141,9 @@ async def upload_rag_doc(
     except UnicodeDecodeError:
         text = raw_bytes.decode("gbk", errors="replace")
 
+    if not text.strip():
+        raise AppError(422, "EMPTY_CONTENT", "文档正文不能为空或仅包含空白字符")
+
     doc_title = title.strip() or filename
     checksum = hashlib.sha256(raw_bytes).hexdigest()
     extra_tags = [t.strip() for t in industry_tags.split(",") if t.strip()]
@@ -219,7 +222,7 @@ def search_rag(
     firmware: Optional[str] = None,
     version: Optional[str] = None,
     project_id: Optional[int] = None,
-    limit: int = 10,
+    limit: int = Query(10, ge=1, le=500),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):

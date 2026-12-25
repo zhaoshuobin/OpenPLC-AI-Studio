@@ -123,6 +123,28 @@ LLM_PROVIDERS = {
     },
 }
 
+
+def get_provider_key_by_type(provider_type: str) -> str | None:
+    for key, cfg in LLM_PROVIDERS.items():
+        if cfg.get("type") == provider_type:
+            return key
+    return None
+
+
+def get_default_real_provider_key() -> str | None:
+    return get_provider_key_by_type("openai_compatible")
+
+
+def get_default_mock_provider_key() -> str:
+    return get_provider_key_by_type("mock") or next(iter(LLM_PROVIDERS.keys()))
+
+
+def get_provider_api_key(provider_key: str | None) -> str:
+    if not provider_key or provider_key not in LLM_PROVIDERS:
+        return ""
+    env_name = LLM_PROVIDERS[provider_key].get("api_key_env", "")
+    return os.getenv(env_name, "").strip() if env_name else ""
+
 PYTHON_API_WHITELIST = [
     "machine.Pin",
     "machine.ADC",

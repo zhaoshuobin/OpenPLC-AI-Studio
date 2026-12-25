@@ -231,6 +231,10 @@ def bulk_edit_nodes(
     if not body.node_ids:
         raise AppError(400, "EMPTY_SELECTION", "请至少选中一个节点进行批量圈改")
 
+    effective_updates = {k: v for k, v in (body.updates or {}).items() if v is not None and v != ""}
+    if not effective_updates:
+        raise AppError(400, "EMPTY_UPDATES", "批量圈改缺少有效更新字段，操作已取消")
+
     nodes = json.loads(flow.nodes_json)
     edges = json.loads(flow.edges_json)
     target_set = set(body.node_ids)
@@ -239,14 +243,15 @@ def bulk_edit_nodes(
     for n in nodes:
         if n.get("id") in target_set:
             data = n.setdefault("data", {})
-            for k, v in body.updates.items():
-                if v is None or v == "":
-                    continue
+            for k, v in effective_updates.items():
                 if k == "label":
                     n["label"] = v
                 else:
                     data[k] = v
             updated_count += 1
+
+    if updated_count == 0:
+        raise AppError(400, "NO_MATCHING_NODES", "未命中任何有效节点 ID，操作已取消")
 
     reverted = flow.status == "confirmed"
     flow.nodes_json = json.dumps(nodes, ensure_ascii=False)

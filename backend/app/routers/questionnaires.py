@@ -2,7 +2,7 @@ import json
 from typing import Any, Dict, List, Optional
 import yaml
 from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 from sqlalchemy.orm import Session
 
 from app import config
@@ -155,7 +155,12 @@ async def create_template(
             body_dict = await request.json()
         except Exception as exc:
             raise AppError(422, "TEMPLATE_PARSE_ERROR", f"请求体 JSON 解析失败: {exc}")
-        body = CreateTemplateRequest(**body_dict)
+        if not isinstance(body_dict, dict):
+            raise AppError(422, "VALIDATION_ERROR", "请求体必须为 JSON 对象")
+        try:
+            body = CreateTemplateRequest(**body_dict)
+        except ValidationError as exc:
+            raise AppError(422, "VALIDATION_ERROR", "模板请求参数校验失败", details=exc.errors())
         explicit_pid = body.project_id
         if body.template_schema is not None:
             parsed = body.template_schema
@@ -303,6 +308,56 @@ def update_template(
     }
 
 
+def _validate_answers_against_schema(schema: Dict[str, Any], answers: Dict[str, Any]):
+    errors: List[str] = []
+    for q in schema.get("questions") or []:
+        qid = q.get("id")
+        qlabel = q.get("label") or qid
+        qtype = q.get("type")
+        required = bool(q.get("required", False))
+        val = answers.get(qid)
+
+        is_empty = (
+            val is None
+            or (isinstance(val, str) and not val.strip())
+            or (isinstance(val, list) and len(val) == 0)
+        )
+        if is_empty:
+            if required:
+                errors.append(f"必填项 `{qid}` ({qlabel}) 不能为空")
+            continue
+
+        if qtype == "number":
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                try:
+                    if isinstance(val, bool):
+                        raise ValueError()
+                    num_val = float(val)
+                except (TypeError, ValueError):
+                    errors.append(f"`{qid}` ({qlabel}) 必须为有效数字")
+                    continue
+            else:
+                num_val = float(val)
+            if q.get("min") is not None and num_val < float(q["min"]):
+                errors.append(f"`{qid}` ({qlabel}) 不能小于最小值 {q['min']}")
+            if q.get("max") is not None and num_val > float(q["max"]):
+                errors.append(f"`{qid}` ({qlabel}) 不能大于最大值 {q['max']}")
+        elif qtype == "radio":
+            opts = q.get("options") or []
+            if not isinstance(val, str) or (opts and val not in opts):
+                errors.append(f"`{qid}` ({qlabel}) 选项 `{val}` 不在允许范围内: {opts}")
+        elif qtype == "checkbox":
+            opts = q.get("options") or []
+            if not isinstance(val, list) or any(not isinstance(item, str) or (opts and item not in opts) for item in val):
+                errors.append(f"`{qid}` ({qlabel}) 多选项包含非法值，允许范围: {opts}")
+        elif qtype == "text":
+            if not isinstance(val, str):
+                errors.append(f"`{qid}` ({qlabel}) 必须为字符串")
+
+    if errors:
+        raise AppError(422, "INVALID_ANSWERS", "问卷答案校验失败: " + "；".join(errors), details=errors)
+
+
 @router.post("/{template_id}/answers")
 def submit_answers(
     template_id: int,
@@ -316,6 +371,9 @@ def submit_answers(
     if not tpl:
         raise AppError(404, "TEMPLATE_NOT_FOUND", "问卷模板不存在")
     assert_project_scope(db, user, tpl.project_id, pid)
+
+    schema = json.loads(tpl.schema_json)
+    _validate_answers_against_schema(schema, body.answers)
 
     ans = QuestionnaireAnswer(
         template_id=tpl.id,

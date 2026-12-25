@@ -1,7 +1,8 @@
 import json
 from collections import defaultdict
 from typing import Optional
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, resolve_project_id, write_audit
@@ -79,6 +80,13 @@ def billing_summary(
         total_tokens += r.total_tokens
         total_cost = round(total_cost + r.cost_usd, 6)
 
+    user_total_spent = float(
+        db.query(func.coalesce(func.sum(LlmCall.cost_usd), 0.0))
+        .filter(LlmCall.user_id == user.id)
+        .scalar()
+        or 0.0
+    )
+
     breakdown = [{"provider": prov, "model": mod, **vals} for (prov, mod), vals in by_model.items()]
     return {
         "scope": "global" if user.role == "B" else "self",
@@ -86,6 +94,7 @@ def billing_summary(
         "total_calls": len(rows),
         "total_tokens": total_tokens,
         "total_cost_usd": total_cost,
+        "user_total_spent_usd": round(user_total_spent, 6),
         "user_quota_usd": user.quota_usd,
         "by_provider_model": breakdown,
     }
@@ -137,7 +146,7 @@ def billing_chart(
 @router.get("/audit-logs")
 def list_audit_logs(
     request: Request,
-    limit: int = 100,
+    limit: int = Query(100, ge=1, le=500),
     action: Optional[str] = None,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
