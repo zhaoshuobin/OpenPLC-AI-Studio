@@ -331,10 +331,17 @@ function showMsg(msg: string, type: 'ok' | 'error' = 'ok') {
 function initAnswersFromSchema(schema: any) {
   const next: Record<string, any> = {}
   for (const q of schema?.questions || []) {
-    if (q.default !== undefined) next[q.id] = Array.isArray(q.default) ? [...q.default] : q.default
-    else if (q.type === 'checkbox') next[q.id] = []
-    else if (q.type === 'number') next[q.id] = 1000
-    else next[q.id] = ''
+    if (q.type === 'checkbox') {
+      if (Array.isArray(q.default)) next[q.id] = [...q.default]
+      else if (q.default !== undefined && q.default !== null && q.default !== '') next[q.id] = [String(q.default)]
+      else next[q.id] = []
+    } else if (q.default !== undefined) {
+      next[q.id] = q.default
+    } else if (q.type === 'number') {
+      next[q.id] = 1000
+    } else {
+      next[q.id] = ''
+    }
   }
   answers.value = next
   editSchema.value = JSON.parse(JSON.stringify(schema))
@@ -345,12 +352,16 @@ function onSelectTemplate() {
 }
 
 async function loadTemplates() {
-  const res = await apiFetch(`/api/questionnaires/templates?project_id=${props.projectId}`)
-  templates.value = res.items || []
-  if (templates.value.length && !selectedTplId.value) {
-    selectedTplId.value = templates.value[0].id
+  try {
+    const res = await apiFetch(`/api/questionnaires/templates?project_id=${props.projectId}`)
+    templates.value = res.items || []
+    if (templates.value.length && !selectedTplId.value) {
+      selectedTplId.value = templates.value[0].id
+    }
+    onSelectTemplate()
+  } catch (e: any) {
+    showMsg(`加载问卷模板失败 (${e.status || 'ERR'}): ${e.message}`, 'error')
   }
-  onSelectTemplate()
 }
 
 function addQuestion() {
@@ -455,18 +466,27 @@ function hydrateVueFlow(flow: any) {
 }
 
 async function loadFlows(pickId?: number) {
-  const res = await apiFetch(`/api/flows?project_id=${props.projectId}`)
-  flows.value = res.items || []
-  if (pickId) selectedFlowId.value = pickId
-  else if (flows.value.length && !selectedFlowId.value) selectedFlowId.value = flows.value[0].id
-  if (selectedFlowId.value) await loadFlowDetail()
-  else activeFlow.value = null
+  try {
+    const res = await apiFetch(`/api/flows?project_id=${props.projectId}`)
+    flows.value = res.items || []
+    if (pickId) selectedFlowId.value = pickId
+    else if (flows.value.length && !selectedFlowId.value) selectedFlowId.value = flows.value[0].id
+    if (selectedFlowId.value) await loadFlowDetail()
+    else activeFlow.value = null
+  } catch (e: any) {
+    showMsg(`加载流程图列表失败 (${e.status || 'ERR'}): ${e.message}`, 'error')
+  }
 }
 
 async function loadFlowDetail() {
   if (!selectedFlowId.value) return
-  const f = await apiFetch(`/api/flows/${selectedFlowId.value}`)
-  hydrateVueFlow(f)
+  try {
+    const f = await apiFetch(`/api/flows/${selectedFlowId.value}`)
+    hydrateVueFlow(f)
+    if (rightTab.value === 'mermaid') await renderMermaid()
+  } catch (e: any) {
+    showMsg(`加载流程图详情失败 (${e.status || 'ERR'}): ${e.message}`, 'error')
+  }
 }
 
 function onNodesChange(changes: any[]) {
@@ -481,11 +501,6 @@ function onNodesChange(changes: any[]) {
 function onNodeClick(evt: any) {
   selectedEdge.value = null
   selectedNode.value = vfNodes.value.find((n) => n.id === evt.node.id) || null
-  if (evt.event?.shiftKey) {
-    const id = evt.node.id
-    if (selectedNodeIds.value.includes(id)) selectedNodeIds.value = selectedNodeIds.value.filter((x) => x !== id)
-    else selectedNodeIds.value.push(id)
-  }
 }
 
 function onNodeDragStop(evt: any) {
@@ -511,11 +526,22 @@ function onConnect(params: any) {
 }
 
 function addNode() {
-  const id = `n_custom_${vfNodes.value.length + 1}`
+  let maxSuffix = 0
+  const existingIds = new Set(vfNodes.value.map((n) => n.id))
+  for (const n of vfNodes.value) {
+    const m = /^n_custom_(\d+)$/.exec(String(n.id || ''))
+    if (m) maxSuffix = Math.max(maxSuffix, Number(m[1]))
+  }
+  let seq = maxSuffix + 1
+  let id = `n_custom_${seq}`
+  while (existingIds.has(id)) {
+    seq += 1
+    id = `n_custom_${seq}`
+  }
   vfNodes.value.push({
     id,
     type: 'default',
-    label: `新增控制节点 ${vfNodes.value.length + 1}`,
+    label: `新增控制节点 ${seq}`,
     position: { x: 180, y: 120 + vfNodes.value.length * 35 },
     data: { board: 'AI-PLC-S3-V2', pin: 'GPIO12', peripheral: 'DO', sampling_ms: 1000, exception_policy: '安全复位' },
   })
@@ -537,13 +563,16 @@ function deleteSelectedEdge() {
 
 async function saveLayout() {
   if (!activeFlow.value) return
-  const payloadNodes = vfNodes.value.map((n) => ({
-    id: n.id,
-    type: n.data?.origType || n.type || 'default',
-    label: n.label,
-    position: { x: Math.round(n.position.x), y: Math.round(n.position.y) },
-    data: { ...n.data },
-  }))
+  const payloadNodes = vfNodes.value.map((n) => {
+    const { origType, ...cleanData } = n.data || {}
+    return {
+      id: n.id,
+      type: origType || n.type || 'default',
+      label: n.label,
+      position: { x: Math.round(n.position.x), y: Math.round(n.position.y) },
+      data: cleanData,
+    }
+  })
   const payloadEdges = vfEdges.value.map((e) => ({
     id: e.id,
     source: e.source,
@@ -557,6 +586,7 @@ async function saveLayout() {
     })
     hydrateVueFlow(res)
     await loadFlows(res.id)
+    if (rightTab.value === 'mermaid') await renderMermaid()
     showMsg(res.reverted_to_draft ? `布局已保存为 v${res.version}，已自动回退 DRAFT（需重新确认才可生成代码）` : `布局与坐标已持久化 (v${res.version})`)
   } catch (e: any) {
     showMsg(`保存布局失败 (${e.status}): ${e.message}`, 'error')
@@ -579,6 +609,7 @@ async function submitBulkEdit() {
     })
     hydrateVueFlow(res)
     await loadFlows(res.id)
+    if (rightTab.value === 'mermaid') await renderMermaid()
     showMsg(`批量圈改成功：更新 ${res.updated_count} 个节点 (v${res.version})`)
   } catch (e: any) {
     showMsg(`批量圈改失败: ${e.message}`, 'error')
@@ -591,6 +622,7 @@ async function confirmFlow() {
     const res = await apiFetch(`/api/flows/${activeFlow.value.id}/confirm`, { method: 'POST' })
     hydrateVueFlow(res.flow)
     await loadFlows(res.flow.id)
+    if (rightTab.value === 'mermaid') await renderMermaid()
     showMsg(`流程图已确认锁定！snapshot_hash = ${res.snapshot.snapshot_hash}`)
   } catch (e: any) {
     showMsg(`确认锁定失败 (${e.status}): ${e.message}`, 'error')

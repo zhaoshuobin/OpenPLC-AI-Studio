@@ -13,23 +13,29 @@
         </button>
       </div>
 
+      <div v-if="notice" class="p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl">
+        {{ notice }}
+      </div>
+
       <!-- KPI Cards -->
       <div class="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
         <div class="p-4 bg-slate-50 rounded-xl border border-slate-200/80">
-          <div class="text-xs text-slate-500">总调用次数</div>
+          <div class="text-xs text-slate-500">当前项目调用次数</div>
           <div class="text-2xl font-bold text-slate-900 mt-1 font-mono">{{ summary?.total_calls ?? 0 }}</div>
         </div>
         <div class="p-4 bg-slate-50 rounded-xl border border-slate-200/80">
-          <div class="text-xs text-slate-500">累计 Tokens</div>
+          <div class="text-xs text-slate-500">当前项目累计 Tokens</div>
           <div class="text-2xl font-bold text-blue-600 mt-1 font-mono">{{ summary?.total_tokens ?? 0 }}</div>
         </div>
         <div class="p-4 bg-slate-50 rounded-xl border border-slate-200/80">
-          <div class="text-xs text-slate-500">估算总费用 (USD)</div>
+          <div class="text-xs text-slate-500">当前项目估算费用 (USD)</div>
           <div class="text-2xl font-bold text-emerald-600 mt-1 font-mono">${{ (summary?.total_cost_usd ?? 0).toFixed(5) }}</div>
         </div>
         <div class="p-4 bg-slate-50 rounded-xl border border-slate-200/80">
-          <div class="text-xs text-slate-500">个人配额上限</div>
-          <div class="text-2xl font-bold text-slate-800 mt-1 font-mono">${{ (summary?.user_quota_usd ?? 1).toFixed(2) }}</div>
+          <div class="text-xs text-slate-500">跨项目个人已用 / 配额上限</div>
+          <div class="text-lg font-bold text-slate-800 mt-1.5 font-mono">
+            ${{ (summary?.user_total_spent_usd ?? 0).toFixed(4) }} / ${{ (summary?.user_quota_usd ?? 1).toFixed(2) }}
+          </div>
         </div>
       </div>
 
@@ -76,41 +82,57 @@ import * as echarts from 'echarts'
 import { apiFetch } from '../api'
 
 const props = defineProps<{ projectId: number }>()
+const notice = ref('')
 const summary = ref<any>(null)
 const calls = ref<any[]>([])
 const chartEl = ref<HTMLElement | null>(null)
 let chartInstance: echarts.ECharts | null = null
 
-async function loadBilling() {
-  const [sRes, cRes, chRes] = await Promise.all([
-    apiFetch(`/api/billing/summary?project_id=${props.projectId}`),
-    apiFetch(`/api/billing/calls?project_id=${props.projectId}`),
-    apiFetch(`/api/billing/chart?project_id=${props.projectId}`),
-  ])
-  summary.value = sRes
-  calls.value = cRes.items || []
+function handleResize() {
+  chartInstance?.resize()
+}
 
-  if (chartEl.value) {
-    if (!chartInstance) chartInstance = echarts.init(chartEl.value)
-    chartInstance.setOption({
-      title: { text: '按 Provider / Model 汇总 Tokens 消耗', left: 'center', top: 8, textStyle: { fontSize: 12, color: '#334155' } },
-      tooltip: { trigger: 'axis' },
-      grid: { left: 50, right: 24, top: 42, bottom: 32 },
-      xAxis: { type: 'category', data: chRes.by_model?.labels || [] },
-      yAxis: { type: 'value', name: 'Tokens' },
-      series: [
-        {
-          name: 'Tokens',
-          type: 'bar',
-          barMaxWidth: 48,
-          data: chRes.by_model?.tokens || [],
-          itemStyle: { color: '#2563eb', borderRadius: [6, 6, 0, 0] },
-        },
-      ],
-    })
+async function loadBilling() {
+  try {
+    notice.value = ''
+    const [sRes, cRes, chRes] = await Promise.all([
+      apiFetch(`/api/billing/summary?project_id=${props.projectId}`),
+      apiFetch(`/api/billing/calls?project_id=${props.projectId}`),
+      apiFetch(`/api/billing/chart?project_id=${props.projectId}`),
+    ])
+    summary.value = sRes
+    calls.value = cRes.items || []
+
+    if (chartEl.value) {
+      if (!chartInstance) chartInstance = echarts.init(chartEl.value)
+      chartInstance.setOption({
+        title: { text: '按 Provider / Model 汇总 Tokens 消耗', left: 'center', top: 8, textStyle: { fontSize: 12, color: '#334155' } },
+        tooltip: { trigger: 'axis' },
+        grid: { left: 50, right: 24, top: 42, bottom: 32 },
+        xAxis: { type: 'category', data: chRes.by_model?.labels || [] },
+        yAxis: { type: 'value', name: 'Tokens' },
+        series: [
+          {
+            name: 'Tokens',
+            type: 'bar',
+            barMaxWidth: 48,
+            data: chRes.by_model?.tokens || [],
+            itemStyle: { color: '#2563eb', borderRadius: [6, 6, 0, 0] },
+          },
+        ],
+      })
+    }
+  } catch (e: any) {
+    notice.value = `加载计费统计失败 (${e.status || 'ERR'}): ${e.message}`
   }
 }
 
-onMounted(loadBilling)
-onBeforeUnmount(() => chartInstance?.dispose())
+onMounted(() => {
+  window.addEventListener('resize', handleResize)
+  loadBilling()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', handleResize)
+  chartInstance?.dispose()
+})
 </script>

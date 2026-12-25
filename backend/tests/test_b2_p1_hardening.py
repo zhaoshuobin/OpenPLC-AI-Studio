@@ -447,3 +447,38 @@ def test_b2_05_project_member_remove_change_password_and_ssrf_query_fragment(cli
         )
         assert r_ssrf.status_code == 400
         assert r_ssrf.json()["error"]["code"] == "UNSAFE_BASE_URL"
+
+
+def test_b3_00_zero_quota_fake_byok_mock_and_nan_number_answer(client: TestClient):
+    """B3-00: 0-quota user passing fake BYOK header to mock_plc still gets 429; NaN/Inf number answers get 422."""
+    hb = login_bearer_headers(client, "admin", "admin123")
+    ha = login_bearer_headers(client, "engineer_a", "user123")
+    me_a = client.get("/api/me", headers=ha).json()
+
+    # 1. Exhaust engineer_a quota and send fake BYOK header targeting mock_plc -> MUST still be 429
+    assert client.patch(f"/api/users/{me_a['id']}/permissions", headers=hb, json={"quota_usd": 0.0}).status_code == 200
+    r_mock_byok = client.post(
+        "/api/agent/chat",
+        headers={**ha, "X-LLM-API-Key": "sk-fake-byok-for-mock-123456"},
+        json={"message": "bypass quota on mock", "provider": "mock_plc"},
+    )
+    assert r_mock_byok.status_code == 429
+    assert r_mock_byok.json()["error"]["code"] == "QUOTA_EXCEEDED"
+
+    # 2. NaN / Inf / -Inf in number questionnaire answer -> 422
+    tpl_id = client.get("/api/questionnaires/templates", headers=hb).json()["items"][0]["id"]
+    base_answers = {
+        "board_type": "AI-PLC-S3-V2 (ESP32-S3)",
+        "peripherals": ["NTC温度传感器(ADC)"],
+        "pin_mapping": "ADC=GPIO1",
+        "control_target": "45-55C",
+        "exception_policy": "立即切断所有继电器并上报报警日志",
+    }
+    for bad_num in ("NaN", "inf", "-inf", "Infinity"):
+        r_nan = client.post(
+            f"/api/questionnaires/{tpl_id}/answers",
+            headers=hb,
+            json={"answers": {**base_answers, "sampling_ms": bad_num}},
+        )
+        assert r_nan.status_code == 422, f"Expected 422 for sampling_ms={bad_num}, got {r_nan.status_code}"
+

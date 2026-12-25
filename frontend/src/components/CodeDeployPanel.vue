@@ -191,11 +191,21 @@
               #{{ r.id }} {{ r.release_id }} (v{{ r.flow_version }} · {{ r.capability_version }})
             </option>
           </select>
-          <button v-if="selectedReleaseId" @click="simulateDeploy(false)" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-medium">
-            模拟正常下发
+          <button
+            v-if="selectedReleaseId"
+            @click="simulateDeploy(false)"
+            :disabled="deviceId === null || deploying"
+            class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-xs font-medium"
+          >
+            {{ deploying ? '下发中...' : '模拟正常下发' }}
           </button>
-          <button v-if="selectedReleaseId" @click="simulateDeploy(true)" class="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-medium">
-            模拟中断 RESUME 续传
+          <button
+            v-if="selectedReleaseId"
+            @click="simulateDeploy(true)"
+            :disabled="deviceId === null || deploying"
+            class="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-lg text-xs font-medium"
+          >
+            {{ deploying ? '下发中...' : '模拟中断 RESUME 续传' }}
           </button>
           <button v-if="selectedReleaseId" @click="downloadPkgZip" class="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-medium">
             下载 ZIP
@@ -242,10 +252,10 @@
           <div class="flex flex-wrap justify-between items-center gap-2 text-xs">
             <span class="font-semibold text-sky-300">模拟设备运行日志 (环形缓冲 · 脱敏)</span>
             <div class="flex gap-1">
-              <button @click="runAction('start')" class="px-2 py-0.5 bg-emerald-700 hover:bg-emerald-600 rounded">启动</button>
-              <button @click="runAction('stop')" class="px-2 py-0.5 bg-red-700 hover:bg-red-600 rounded">停止</button>
-              <button @click="runAction('status')" class="px-2 py-0.5 bg-slate-700 hover:bg-slate-600 rounded">状态</button>
-              <button @click="runAction('repl')" class="px-2 py-0.5 bg-blue-700 hover:bg-blue-600 rounded">REPL</button>
+              <button @click="runAction('start')" :disabled="deviceId === null" class="px-2 py-0.5 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 rounded">启动</button>
+              <button @click="runAction('stop')" :disabled="deviceId === null" class="px-2 py-0.5 bg-red-700 hover:bg-red-600 disabled:opacity-40 rounded">停止</button>
+              <button @click="runAction('status')" :disabled="deviceId === null" class="px-2 py-0.5 bg-slate-700 hover:bg-slate-600 disabled:opacity-40 rounded">状态</button>
+              <button @click="runAction('repl')" :disabled="deviceId === null" class="px-2 py-0.5 bg-blue-700 hover:bg-blue-600 disabled:opacity-40 rounded">REPL</button>
             </div>
           </div>
           <div class="font-mono text-[11px] space-y-1 max-h-60 overflow-y-auto">
@@ -277,6 +287,7 @@ const selectedModel = ref('')
 const loading = ref(true)
 const generating = ref(false)
 const reviewing = ref(false)
+const deploying = ref(false)
 const codeTab = ref<'main.py' | 'config.json' | 'io_binding.json' | 'notes'>('main.py')
 const artifacts = ref<any[]>([])
 const selectedArtifactId = ref<number | null>(null)
@@ -348,6 +359,8 @@ async function loadData() {
     releases.value = rRes.items || []
     if (releases.value.length && !selectedReleaseId.value) selectedReleaseId.value = releases.value[0].id
     runLogs.value = lRes.items || []
+  } catch (e: any) {
+    showMsg(`加载代码与发布数据失败 (${e.status || 'ERR'}): ${e.message}`, 'error')
   } finally {
     loading.value = false
   }
@@ -451,7 +464,8 @@ async function createRelease() {
 }
 
 async function simulateDeploy(interrupt: boolean) {
-  if (!selectedReleaseId.value || props.deviceId === null) return
+  if (!selectedReleaseId.value || props.deviceId === null || deploying.value) return
+  deploying.value = true
   try {
     const res = await apiFetch('/api/device/simulate', {
       method: 'POST',
@@ -468,6 +482,8 @@ async function simulateDeploy(interrupt: boolean) {
     runLogs.value = lRes.items || []
   } catch (e: any) {
     showMsg(`模拟下发失败 (${e.status}): ${e.message}`, 'error')
+  } finally {
+    deploying.value = false
   }
 }
 

@@ -217,6 +217,7 @@
               <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
               <select
                 v-model="selectedDeviceId"
+                @change="activeDeviceId = selectedDeviceId"
                 class="bg-transparent text-slate-700 font-mono text-xs focus:outline-none"
               >
                 <option v-for="d in devices" :key="d.id" :value="d.id">
@@ -229,13 +230,18 @@
             </span>
 
             <span
-              :class="isByokActive ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-slate-100 text-slate-600 border-slate-200'"
+              :class="llmModeBadge.cls"
               class="px-2.5 py-1 rounded-lg border font-medium"
             >
-              {{ isByokActive ? 'BYOK 真实模型就绪' : 'Mock 离线模式' }}
+              {{ llmModeBadge.label }}
             </span>
           </div>
         </header>
+
+        <div v-if="shellError" class="mx-6 mt-4 p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl flex items-center justify-between">
+          <span>{{ shellError }}</span>
+          <button @click="shellError = ''" class="text-red-500 hover:text-red-700 font-semibold ml-3">✕</button>
+        </div>
 
         <!-- Dynamic View Canvas -->
         <main class="flex-1 p-6 overflow-y-auto">
@@ -311,16 +317,30 @@ const showDemoAccounts = import.meta.env.VITE_SHOW_DEMO_ACCOUNTS !== 'false'
 const activeTab = ref('flow')
 const projects = ref<any[]>([])
 const selectedProjectId = ref<number>(1)
+const activeProjectId = ref<number>(1)
 const devices = ref<any[]>([])
 const selectedDeviceId = ref<number | null>(null)
+const activeDeviceId = ref<number | null>(null)
 const jumpFlowId = ref<number | undefined>(undefined)
 
 const showNewProj = ref(false)
 const newProjName = ref('')
 const byokModalOpen = ref(false)
+const shellError = ref('')
+const serverRealLlmConfigured = ref(false)
 
-const projectId = computed(() => selectedProjectId.value || 1)
-const deviceId = computed<number | null>(() => selectedDeviceId.value ?? devices.value[0]?.id ?? null)
+const projectId = computed(() => activeProjectId.value || 1)
+const deviceId = computed<number | null>(() => activeDeviceId.value)
+
+const llmModeBadge = computed(() => {
+  if (isByokActive.value) {
+    return { label: 'BYOK 真实模型就绪', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' }
+  }
+  if (serverRealLlmConfigured.value) {
+    return { label: '服务端真实模型就绪', cls: 'bg-blue-50 text-blue-700 border-blue-200' }
+  }
+  return { label: 'Mock 离线模式', cls: 'bg-slate-100 text-slate-600 border-slate-200' }
+})
 
 const navGroups = computed(() => {
   const groups = [
@@ -363,10 +383,32 @@ function fillAccount(u: string, p: string) {
   loginForm.value.password = p
 }
 
-async function loadProjectDevices() {
-  const dRes = await apiFetch(`/api/devices?project_id=${selectedProjectId.value}`)
-  devices.value = dRes.items || []
-  selectedDeviceId.value = devices.value.length ? devices.value[0].id : null
+async function loadProjectDevices(targetProjectId?: number) {
+  const pid = targetProjectId ?? activeProjectId.value
+  try {
+    shellError.value = ''
+    const dRes = await apiFetch(`/api/devices?project_id=${pid}`)
+    const nextDevices = dRes.items || []
+    const nextDevId = nextDevices.length ? nextDevices[0].id : null
+    devices.value = nextDevices
+    selectedDeviceId.value = nextDevId
+    // Commit projectId & deviceId atomically so child panels never mount with (newProject, oldDevice)
+    activeProjectId.value = pid
+    activeDeviceId.value = nextDevId
+  } catch (e: any) {
+    shellError.value = `加载项目 #${pid} 设备失败 (${e.status || 'ERR'}): ${e.message}`
+  }
+}
+
+async function loadServerProviderStatus() {
+  try {
+    const pRes = await apiFetch('/api/llm/providers')
+    serverRealLlmConfigured.value = (pRes.items || []).some(
+      (p: any) => p.type === 'openai_compatible' && Boolean(p.configured)
+    )
+  } catch {
+    serverRealLlmConfigured.value = false
+  }
 }
 
 async function bootstrapContext() {
@@ -378,28 +420,35 @@ async function bootstrapContext() {
     selectedProjectId.value = projects.value[0].id
     setActiveProjectId(selectedProjectId.value)
   }
-  await loadProjectDevices()
+  await Promise.all([loadProjectDevices(selectedProjectId.value), loadServerProviderStatus()])
 }
 
 async function onSwitchProject() {
-  setActiveProjectId(selectedProjectId.value)
+  const nextPid = selectedProjectId.value
+  setActiveProjectId(nextPid)
   jumpFlowId.value = undefined
-  await loadProjectDevices()
+  await loadProjectDevices(nextPid)
 }
 
 async function createProject() {
   if (!newProjName.value.trim()) return
-  const p = await apiFetch('/api/projects', {
-    method: 'POST',
-    body: JSON.stringify({ name: newProjName.value.trim(), description: '新建工作台项目' }),
-  })
-  newProjName.value = ''
-  showNewProj.value = false
-  const pRes = await apiFetch('/api/projects')
-  projects.value = pRes.items || []
-  selectedProjectId.value = p.id
-  setActiveProjectId(p.id)
-  await loadProjectDevices()
+  try {
+    shellError.value = ''
+    const p = await apiFetch('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify({ name: newProjName.value.trim(), description: '新建工作台项目' }),
+    })
+    newProjName.value = ''
+    showNewProj.value = false
+    const pRes = await apiFetch('/api/projects')
+    projects.value = pRes.items || []
+    selectedProjectId.value = p.id
+    setActiveProjectId(p.id)
+    jumpFlowId.value = undefined
+    await loadProjectDevices(p.id)
+  } catch (e: any) {
+    shellError.value = `创建项目失败 (${e.status || 'ERR'}): ${e.message}`
+  }
 }
 
 async function doLogin() {
@@ -426,6 +475,8 @@ async function logout() {
   }
   clearByok()
   setActiveProjectId(null)
+  serverRealLlmConfigured.value = false
+  shellError.value = ''
   user.value = null
   activeTab.value = 'flow'
 }

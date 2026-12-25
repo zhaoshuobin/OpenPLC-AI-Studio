@@ -49,11 +49,15 @@
         </div>
       </div>
 
+      <div v-if="isByokActive && byokState.model" class="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1.5 rounded-lg">
+        BYOK 内存模型覆盖已生效：<span class="font-mono font-semibold">{{ byokState.model }}</span>（发送消息将优先使用该配置）
+      </div>
+
       <div v-if="notice" class="p-2.5 bg-red-50 border border-red-200 text-red-700 text-xs rounded-lg">
         {{ notice }}
       </div>
 
-      <div class="flex-1 bg-slate-50 border border-slate-200/80 rounded-xl p-4 space-y-3.5 overflow-y-auto" style="max-height: 440px;">
+      <div ref="chatListEl" class="flex-1 bg-slate-50 border border-slate-200/80 rounded-xl p-4 space-y-3.5 overflow-y-auto" style="max-height: 440px;">
         <div v-if="messages.length === 0" class="text-xs text-slate-400 text-center py-16">
           输入硬件接线、安全联锁或工艺控制问题（例如：“反应釜温控急停和 GPIO12 继电器如何设计？”）
         </div>
@@ -97,7 +101,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, computed, watch, nextTick, onMounted } from 'vue'
 import { apiFetch } from '../api'
 import { byokState, isByokActive } from '../stores/byok'
 
@@ -112,6 +116,14 @@ const activeSessionId = ref<number | null>(null)
 const messages = ref<any[]>([])
 const chatInput = ref('')
 const sending = ref(false)
+const chatListEl = ref<HTMLElement | null>(null)
+
+async function scrollToBottom() {
+  await nextTick()
+  if (chatListEl.value) {
+    chatListEl.value.scrollTop = chatListEl.value.scrollHeight
+  }
+}
 
 const currentModels = computed(() => providers.value.find((p) => p.provider === selectedProvider.value)?.models || [])
 
@@ -136,43 +148,67 @@ watch(isByokActive, () => {
 })
 
 async function loadProviders() {
-  const res = await apiFetch('/api/llm/providers')
-  providers.value = res.items || []
-  if (providers.value.length && !selectedProvider.value) {
-    syncDefaultProvider()
+  try {
+    const res = await apiFetch('/api/llm/providers')
+    providers.value = res.items || []
+    if (providers.value.length && !selectedProvider.value) {
+      syncDefaultProvider()
+    }
+  } catch (e: any) {
+    notice.value = `加载模型列表失败 (${e.status || 'ERR'}): ${e.message}`
   }
 }
 
 async function loadSessions() {
-  const res = await apiFetch(`/api/agent/sessions?project_id=${props.projectId}`)
-  sessions.value = res.items || []
-  if (sessions.value.length && !activeSessionId.value) {
-    await selectSession(sessions.value[0].id)
+  try {
+    const res = await apiFetch(`/api/agent/sessions?project_id=${props.projectId}`)
+    sessions.value = res.items || []
+    if (sessions.value.length && !activeSessionId.value) {
+      await selectSession(sessions.value[0].id)
+    }
+  } catch (e: any) {
+    notice.value = `加载会话列表失败 (${e.status || 'ERR'}): ${e.message}`
   }
 }
 
 async function selectSession(sid: number) {
-  activeSessionId.value = sid
-  const res = await apiFetch(`/api/agent/sessions/${sid}/messages`)
-  messages.value = res.items || []
+  try {
+    notice.value = ''
+    activeSessionId.value = sid
+    const res = await apiFetch(`/api/agent/sessions/${sid}/messages`)
+    messages.value = res.items || []
+    await scrollToBottom()
+  } catch (e: any) {
+    notice.value = `加载会话消息失败 (${e.status || 'ERR'}): ${e.message}`
+  }
 }
 
 async function createNewSession() {
-  const s = await apiFetch('/api/agent/sessions', {
-    method: 'POST',
-    body: JSON.stringify({ project_id: props.projectId, device_id: props.deviceId ?? 0, title: '新工程对话' }),
-  })
-  await loadSessions()
-  await selectSession(s.id)
+  try {
+    notice.value = ''
+    const s = await apiFetch('/api/agent/sessions', {
+      method: 'POST',
+      body: JSON.stringify({ project_id: props.projectId, device_id: props.deviceId ?? 0, title: '新工程对话' }),
+    })
+    await loadSessions()
+    await selectSession(s.id)
+  } catch (e: any) {
+    notice.value = `新建会话失败 (${e.status || 'ERR'}): ${e.message}`
+  }
 }
 
 async function deleteSession(sid: number) {
-  await apiFetch(`/api/agent/sessions/${sid}`, { method: 'DELETE' })
-  if (activeSessionId.value === sid) {
-    activeSessionId.value = null
-    messages.value = []
+  try {
+    notice.value = ''
+    await apiFetch(`/api/agent/sessions/${sid}`, { method: 'DELETE' })
+    if (activeSessionId.value === sid) {
+      activeSessionId.value = null
+      messages.value = []
+    }
+    await loadSessions()
+  } catch (e: any) {
+    notice.value = `删除会话失败 (${e.status || 'ERR'}): ${e.message}`
   }
-  await loadSessions()
 }
 
 async function sendChat() {
@@ -181,6 +217,7 @@ async function sendChat() {
   chatInput.value = ''
   notice.value = ''
   messages.value.push({ role: 'user', content: text })
+  await scrollToBottom()
   sending.value = true
   try {
     const effectiveModel = (isByokActive.value && byokState.model.trim()) || selectedModel.value
@@ -205,8 +242,12 @@ async function sendChat() {
       execution_mode: res.execution_mode,
       citations: res.citations,
     })
+    await scrollToBottom()
     await loadSessions()
   } catch (e: any) {
+    // Rollback optimistic user bubble and restore draft input on send failure
+    messages.value.pop()
+    chatInput.value = text
     notice.value = `调用失败 (HTTP ${e.status} ${e.code}): ${e.message}`
   } finally {
     sending.value = false

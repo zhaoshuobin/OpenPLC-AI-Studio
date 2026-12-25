@@ -278,6 +278,41 @@ async function runTests() {
     passed.push('6. Mid-transfer ABORT cleanly stops and marks task ABORTED')
   }
 
+  // Test 7 (B3-01): Non-finite MTU / characteristicBytes (NaN / Infinity) rejected
+  {
+    const dev = new SimulatedBleDevice()
+    assert.throws(() => dev.connect({ mtu: NaN }), /INVALID_BLE_PARAMS/)
+    assert.throws(() => dev.connect({ mtu: Infinity }), /INVALID_BLE_PARAMS/)
+    assert.throws(() => dev.connect({ characteristicBytes: NaN }), /INVALID_BLE_PARAMS/)
+    assert.throws(() => dev.connect({ mtu: 3 }), /INVALID_BLE_PARAMS/)
+    passed.push('7. Non-finite/invalid MTU and characteristicBytes (NaN/Infinity) are rejected')
+  }
+
+  // Test 8 (B3-01): Async abort during pacing sleep exits cleanly without INVALID_STATE and reports ABORT to backend
+  {
+    const payload = makeSamplePayload(1000)
+    const mock = createStrictMockBackend(payload)
+    const relay = new MockBleRelay(null, null, {
+      requestFn: mock.requestFn,
+      pacingDelayMs: 40,
+    })
+    await relay.connectMockDevice()
+    const timer = setTimeout(() => relay.abort(), 15)
+    const res = await relay.relayPackageToDevice({
+      taskId: 104,
+      arrayBuffer: payload,
+      expectedSha256: mock.expectedSha,
+      alreadyFetched: true,
+    })
+    clearTimeout(timer)
+    assert.strictEqual(res.status, 'ABORTED')
+    assert.strictEqual(mock.state.status, 'ABORTED')
+    assert.strictEqual(relay.device.state, 'ABORTED')
+    assert.ok(mock.state.events.some((e) => e.event_type === 'ABORT'), 'Backend must receive ABORT event')
+    assert.ok(!mock.state.events.some((e) => e.event_type === 'CLIENT_FETCHED'), 'alreadyFetched=true avoids duplicate CLIENT_FETCHED')
+    passed.push('8. Async abort during sleep avoids INVALID_STATE race, reports ABORT, and skips duplicate CLIENT_FETCHED')
+  }
+
   console.log(`\nALL ${passed.length} BLE PROTOCOL TESTS PASSED:`)
   passed.forEach((line) => console.log(`  [PASS] ${line}`))
 }

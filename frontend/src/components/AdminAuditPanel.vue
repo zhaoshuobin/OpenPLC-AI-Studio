@@ -14,7 +14,7 @@
         <h3 class="font-semibold text-slate-900 text-sm">1. 用户与项目成员管理（仅管理员 B）</h3>
         <div class="flex flex-wrap gap-2 text-xs">
           <input v-model="newUser.username" class="border border-slate-300 rounded-lg px-2.5 py-1.5" placeholder="新用户名 (如 eng_b)" />
-          <input v-model="newUser.password" class="border border-slate-300 rounded-lg px-2.5 py-1.5" placeholder="初始密码" />
+          <input v-model="newUser.password" type="password" autocomplete="new-password" class="border border-slate-300 rounded-lg px-2.5 py-1.5" placeholder="初始密码" />
           <button @click="createUser" class="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-medium">+ 新增工程师 A</button>
         </div>
       </div>
@@ -46,6 +46,7 @@
               <td class="p-2.5 font-mono">${{ u.quota_usd }}</td>
               <td class="p-2.5 space-x-1.5">
                 <button v-if="u.role === 'A'" @click="addToCurrentProject(u)" class="px-2 py-1 bg-slate-100 hover:bg-slate-200 rounded text-slate-700">授权当前项目</button>
+                <button v-if="u.role === 'A'" @click="removeFromCurrentProject(u)" class="px-2 py-1 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded text-amber-800">移出当前项目</button>
                 <button v-if="u.role === 'A' && u.active" @click="toggleGenerate(u)" class="px-2 py-1 bg-slate-100 hover:bg-slate-200 rounded text-slate-700">切换生成权</button>
                 <button v-if="u.role === 'A' && u.active" @click="disableUser(u)" class="px-2 py-1 bg-red-600 hover:bg-red-700 text-white rounded">逻辑禁用(RAG归B)</button>
                 <button v-if="u.role === 'A' && !u.active" @click="enableUser(u)" class="px-2 py-1 bg-emerald-600 text-white rounded">恢复启用</button>
@@ -172,28 +173,52 @@ async function addToCurrentProject(u: any) {
   }
 }
 
+async function removeFromCurrentProject(u: any) {
+  try {
+    await apiFetch(`/api/projects/${props.projectId}/members/${u.id}`, {
+      method: 'DELETE',
+    })
+    showMsg(`已将 ${u.username} 移出当前项目 #${props.projectId}`)
+    await loadAll()
+  } catch (e: any) {
+    showMsg(`移出失败 (${e.status || 'ERR'}): ${e.message}`, 'error')
+  }
+}
+
 async function toggleGenerate(u: any) {
-  await apiFetch(`/api/users/${u.id}/permissions`, {
-    method: 'PATCH',
-    body: JSON.stringify({ can_generate: !u.can_generate }),
-  })
-  showMsg(`已更新 ${u.username} 代码生成权限`)
-  await loadAll()
+  try {
+    await apiFetch(`/api/users/${u.id}/permissions`, {
+      method: 'PATCH',
+      body: JSON.stringify({ can_generate: !u.can_generate }),
+    })
+    showMsg(`已更新 ${u.username} 代码生成权限`)
+    await loadAll()
+  } catch (e: any) {
+    showMsg(`更新权限失败 (${e.status || 'ERR'}): ${e.message}`, 'error')
+  }
 }
 
 async function disableUser(u: any) {
-  const res = await apiFetch(`/api/users/${u.id}`, { method: 'DELETE' })
-  showMsg(res.message)
-  await loadAll()
+  try {
+    const res = await apiFetch(`/api/users/${u.id}`, { method: 'DELETE' })
+    showMsg(res.message)
+    await loadAll()
+  } catch (e: any) {
+    showMsg(`禁用失败 (${e.status || 'ERR'}): ${e.message}`, 'error')
+  }
 }
 
 async function enableUser(u: any) {
-  await apiFetch(`/api/users/${u.id}/permissions`, {
-    method: 'PATCH',
-    body: JSON.stringify({ active: true }),
-  })
-  showMsg(`已恢复账号 ${u.username}`)
-  await loadAll()
+  try {
+    await apiFetch(`/api/users/${u.id}/permissions`, {
+      method: 'PATCH',
+      body: JSON.stringify({ active: true }),
+    })
+    showMsg(`已恢复账号 ${u.username}`)
+    await loadAll()
+  } catch (e: any) {
+    showMsg(`恢复失败 (${e.status || 'ERR'}): ${e.message}`, 'error')
+  }
 }
 
 async function registerDevice() {

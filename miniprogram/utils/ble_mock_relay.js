@@ -47,12 +47,18 @@ class SimulatedBleDevice {
   }
 
   connect(params = {}) {
-    const mtu = Number(params.mtu || PROTOCOL.BLE.DEFAULT_MTU)
-    const characteristicBytes = Number(
-      params.characteristicBytes || PROTOCOL.BLE.CHARACTERISTIC_BYTES
-    )
-    if (mtu <= PROTOCOL.BLE.ATT_HEADER_BYTES || characteristicBytes <= 0) {
-      throw new Error('INVALID_BLE_PARAMS: MTU 或特征缓冲区长度非法')
+    const mtu = params.mtu !== undefined ? Number(params.mtu) : PROTOCOL.BLE.DEFAULT_MTU
+    const characteristicBytes =
+      params.characteristicBytes !== undefined
+        ? Number(params.characteristicBytes)
+        : PROTOCOL.BLE.CHARACTERISTIC_BYTES
+    if (
+      !Number.isFinite(mtu) ||
+      !Number.isFinite(characteristicBytes) ||
+      mtu <= PROTOCOL.BLE.ATT_HEADER_BYTES ||
+      characteristicBytes <= 0
+    ) {
+      throw new Error('INVALID_BLE_PARAMS: MTU 或特征缓冲区长度必须为合法有限正数')
     }
     this.mtu = mtu
     this.characteristicBytes = characteristicBytes
@@ -275,15 +281,38 @@ class MockBleRelay {
 
   abort() {
     this.aborted = true
+    this.log('[BLE-MOCK] 收到用户 ABORT 指令，将在当前安全检查点中止中继并上报服务端...')
+  }
+
+  async _finalizeAbort(taskId, attemptTag, seq, offset, totalBytes, localSha) {
     this.device.abort()
-    this.log('[BLE-MOCK] 收到用户 ABORT 指令，准备中止当前中继任务...')
+    await this.requestFn(PROTOCOL.API.DOWNLOAD_TASK_EVENTS(taskId), 'POST', {
+      event_key: `MP_ABORT:${taskId}:${attemptTag}:${seq}`,
+      event_type: PROTOCOL.EVENTS.ABORT,
+      seq,
+      offset,
+      detail: { reason: 'user_aborted_in_miniprogram' },
+    })
+    this.onProgress({
+      percent: totalBytes > 0 ? Math.round((offset / totalBytes) * 100) : 0,
+      status: 'ABORTED',
+      offset,
+      totalBytes,
+    })
+    return { status: 'ABORTED', sha256: localSha, offset, totalBytes }
   }
 
   getStatus() {
     return this.device.getStatus()
   }
 
-  async relayPackageToDevice({ taskId, arrayBuffer, expectedSha256, simulateInterrupt = false }) {
+  async relayPackageToDevice({
+    taskId,
+    arrayBuffer,
+    expectedSha256,
+    simulateInterrupt = false,
+    alreadyFetched = false,
+  }) {
     if (!this.device.connected) {
       throw new Error('请先扫描并连接模拟 AI-PLC 设备')
     }
@@ -292,15 +321,17 @@ class MockBleRelay {
     const totalBytes = bytes.length
     const localSha = sha256Bytes(bytes)
 
-    // 1. CLIENT_FETCHED (HTTP 拉包完成绝不代表设备已提交)
+    // 1. CLIENT_FETCHED (使用与服务端一致的幂等 event_key，若拉包时已携带 task_id 触发则不再重复上报)
     this.log(`[HTTP] 发布包拉取完成 (${totalBytes}B)，客户端 SHA-256=${localSha.slice(0, 16)}...`)
-    await this.requestFn(PROTOCOL.API.DOWNLOAD_TASK_EVENTS(taskId), 'POST', {
-      event_key: `MP_FETCHED:${taskId}`,
-      event_type: PROTOCOL.EVENTS.CLIENT_FETCHED,
-      seq: 0,
-      offset: 0,
-      detail: { source: 'miniprogram_simulated_ble', note: 'HTTP拉包完成(未提交设备)' },
-    })
+    if (!alreadyFetched) {
+      await this.requestFn(PROTOCOL.API.DOWNLOAD_TASK_EVENTS(taskId), 'POST', {
+        event_key: `HTTP_FETCH:${taskId}`,
+        event_type: PROTOCOL.EVENTS.CLIENT_FETCHED,
+        seq: 0,
+        offset: 0,
+        detail: { source: 'miniprogram_simulated_ble', note: 'HTTP拉包完成(未提交设备)' },
+      })
+    }
 
     // 2. BEGIN（初始化设备侧 rxBuffer，并让服务端递增 attempt_id）
     const beginInfo = this.device.begin(totalBytes)
@@ -328,26 +359,18 @@ class MockBleRelay {
 
     while (offset < totalBytes) {
       if (this.aborted) {
-        await this.requestFn(PROTOCOL.API.DOWNLOAD_TASK_EVENTS(taskId), 'POST', {
-          event_key: `MP_ABORT:${taskId}:${attemptTag}:${seq}`,
-          event_type: PROTOCOL.EVENTS.ABORT,
-          seq,
-          offset,
-          detail: { reason: 'user_aborted_in_miniprogram' },
-        })
-        this.onProgress({
-          percent: Math.round((offset / totalBytes) * 100),
-          status: 'ABORTED',
-          offset,
-          totalBytes,
-        })
-        return { status: 'ABORTED', sha256: localSha, offset, totalBytes }
+        return await this._finalizeAbort(taskId, attemptTag, seq, offset, totalBytes, localSha)
       }
 
       const end = Math.min(totalBytes, offset + beginInfo.chunkMax)
       const chunk = bytes.subarray(offset, end)
       const chunkCrc = crc32Bytes(chunk)
       await sleep(this.pacingDelayMs)
+
+      // 睡眠期间若用户点击 ABORT，在 writeChunk 前干净中止并上报服务端 ABORT，消除 INVALID_STATE 竞态
+      if (this.aborted) {
+        return await this._finalizeAbort(taskId, attemptTag, seq, offset, totalBytes, localSha)
+      }
 
       // 真实写入 SimulatedBleDevice 接收缓冲并由设备校验 CRC32 / seq / offset
       const devAck = this.device.writeChunk(chunk, seq, end, chunkCrc)
@@ -392,6 +415,10 @@ class MockBleRelay {
         this.onProgress({ percent: pct, status: 'FAILED (重连中...)', offset: disc.receivedOffset, totalBytes })
         await sleep(Math.min(this.pacingDelayMs * 6, 350))
 
+        if (this.aborted) {
+          return await this._finalizeAbort(taskId, attemptTag, seq, disc.receivedOffset, totalBytes, localSha)
+        }
+
         const resumeInfo = this.device.reconnectAndResume()
         this.log(
           `[BLE-RESUME] 重连成功！查询设备已确认 rxOffset=${resumeInfo.confirmedOffset}B (lastSeq=${resumeInfo.lastSeq})，发送 RESUME`
@@ -408,6 +435,10 @@ class MockBleRelay {
       }
 
       seq += 1
+    }
+
+    if (this.aborted) {
+      return await this._finalizeAbort(taskId, attemptTag, seq, offset, totalBytes, localSha)
     }
 
     // 4. END：在模拟设备侧对完整 rxBuffer 独立重算 SHA-256 并比对

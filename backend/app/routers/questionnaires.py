@@ -1,4 +1,5 @@
 import json
+import math
 from typing import Any, Dict, List, Optional
 import yaml
 from fastapi import APIRouter, Depends, Request
@@ -338,6 +339,9 @@ def _validate_answers_against_schema(schema: Dict[str, Any], answers: Dict[str, 
                     continue
             else:
                 num_val = float(val)
+            if not math.isfinite(num_val):
+                errors.append(f"`{qid}` ({qlabel}) 必须为有限数字（禁止 NaN / Inf）")
+                continue
             if q.get("min") is not None and num_val < float(q["min"]):
                 errors.append(f"`{qid}` ({qlabel}) 不能小于最小值 {q['min']}")
             if q.get("max") is not None and num_val > float(q["max"]):

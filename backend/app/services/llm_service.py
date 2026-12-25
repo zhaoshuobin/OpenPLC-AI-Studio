@@ -196,10 +196,6 @@ async def invoke_llm(
             "安全拦截：禁止在未提供自定义 X-LLM-API-Key 时覆盖 X-LLM-Base-URL",
         )
 
-    # Platform quota only restricts platform-funded calls; BYOK uses caller's own key (cost_usd=0.0)
-    if not byok_key:
-        check_user_quota(db, user)
-
     real_key = config.get_default_real_provider_key()
     mock_key = config.get_default_mock_provider_key()
 
@@ -210,6 +206,10 @@ async def invoke_llm(
             provider = mock_key
 
     cfg = config.LLM_PROVIDERS[provider]
+
+    # Platform quota only skipped when genuinely calling an OpenAI-compatible provider with a BYOK key
+    if not (cfg["type"] == "openai_compatible" and bool(byok_key)):
+        check_user_quota(db, user)
     chosen_model = byok_model or model or cfg["default_model"]
 
     msg_list = messages if messages is not None else [

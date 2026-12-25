@@ -10,6 +10,7 @@ const PROTOCOL = {
   // 与 Web 工作台完全共用的服务器 HTTP/JSON REST API
   API: {
     LOGIN: '/api/auth/login',
+    LOGOUT: '/api/auth/logout',
     ME: '/api/me',
     PROJECTS: '/api/projects',
     DEVICES: '/api/devices',

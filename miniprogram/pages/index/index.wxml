@@ -4,7 +4,7 @@
     <text class="banner-text">⚠️ {{modeBadge}} · 与 Web 端共用服务端协议</text>
   </view>
 
-  <!-- 卡片 1：服务器连接与鉴权 -->
+  <!-- 卡片 1：服务器连接、手动登录/登出与项目/设备选择 -->
   <view class="card">
     <view class="card-header">
       <text class="card-title">1. 连接 OpenPLC-AI-Studio 服务</text>
@@ -13,9 +13,38 @@
     <view class="row">
       <input class="ipt" value="{{baseUrl}}" bindinput="onBaseUrlInput" placeholder="http://127.0.0.1:8000" />
     </view>
-    <view class="btn-row">
-      <button class="btn btn-primary" size="mini" bindtap="loginAdmin">登录管理员 B (admin)</button>
-      <button class="btn btn-secondary" size="mini" bindtap="loginEngineerA">登录工程师 A (engineer_a)</button>
+
+    <view wx:if="{{!loggedIn}}">
+      <view class="row">
+        <input class="ipt" value="{{usernameInput}}" bindinput="onUsernameInput" placeholder="用户名（如 admin / engineer_a）" />
+      </view>
+      <view class="row">
+        <input class="ipt" password="true" value="{{passwordInput}}" bindinput="onPasswordInput" placeholder="密码" />
+      </view>
+      <view class="btn-row">
+        <button class="btn btn-primary" size="mini" bindtap="loginManual">手动登录</button>
+        <button class="btn btn-indigo" size="mini" bindtap="loginAdmin">演示管理员 B</button>
+        <button class="btn btn-secondary" size="mini" bindtap="loginEngineerA">演示工程师 A</button>
+      </view>
+    </view>
+
+    <view wx:else>
+      <view class="info-box">
+        <view class="row">
+          <picker mode="selector" range="{{projectNames}}" value="{{projectIndex}}" bindchange="onProjectChange" disabled="{{projectNames.length === 0}}">
+            <view>当前项目：{{projectNames.length ? projectNames[projectIndex] : '暂无项目'}} ▾</view>
+          </picker>
+        </view>
+        <view>
+          <picker mode="selector" range="{{deviceNames}}" value="{{deviceIndex}}" bindchange="onDeviceChange" disabled="{{deviceNames.length === 0}}">
+            <view>目标设备：{{deviceNames.length ? deviceNames[deviceIndex] : '当前项目暂无设备'}} ▾</view>
+          </picker>
+        </view>
+      </view>
+      <view class="btn-row">
+        <button class="btn btn-secondary" size="mini" bindtap="loadProjectsAndDevices">刷新项目/设备</button>
+        <button class="btn btn-danger" size="mini" bindtap="doLogout">退出登录</button>
+      </view>
     </view>
   </view>
 
@@ -33,7 +62,7 @@
     </view>
     <view class="btn-row">
       <button class="btn btn-primary" size="mini" bindtap="scanAndConnect">扫描并连接模拟 PLC</button>
-      <button class="btn btn-indigo" size="mini" disabled="{{!loggedIn || !bleConnected}}" bindtap="reportCapabilities">上报能力快照 (仅 B)</button>
+      <button class="btn btn-indigo" size="mini" disabled="{{!loggedIn || !bleConnected || !selectedDeviceId}}" bindtap="reportCapabilities">上报能力快照 (仅 B)</button>
     </view>
   </view>
 
@@ -54,10 +83,10 @@
     </view>
     <view class="btn-row">
       <button class="btn btn-secondary" size="mini" disabled="{{!loggedIn}}" bindtap="loadLatestRelease">刷新云端发布包</button>
-      <button class="btn btn-primary" size="mini" disabled="{{!loggedIn || !bleConnected || !latestRelease || transferring}}" bindtap="startNormalRelay">正常分块下发</button>
+      <button class="btn btn-primary" size="mini" disabled="{{!loggedIn || !bleConnected || !latestRelease || !selectedDeviceId || transferring}}" bindtap="startNormalRelay">正常分块下发</button>
     </view>
     <view class="btn-row">
-      <button class="btn btn-warn" size="mini" disabled="{{!loggedIn || !bleConnected || !latestRelease || transferring}}" bindtap="startResumeRelay">模拟断线 RESUME 续传</button>
+      <button class="btn btn-warn" size="mini" disabled="{{!loggedIn || !bleConnected || !latestRelease || !selectedDeviceId || transferring}}" bindtap="startResumeRelay">模拟断线 RESUME 续传</button>
       <button class="btn btn-danger" size="mini" disabled="{{!transferring}}" bindtap="abortRelay">ABORT 中止</button>
       <button class="btn btn-secondary" size="mini" bindtap="queryStatus">STATUS</button>
     </view>
@@ -67,13 +96,13 @@
   <view class="card">
     <view class="card-header">
       <text class="card-title">4. 协议帧日志 & 设备运行控制</text>
-      <button class="btn btn-secondary" size="mini" disabled="{{!loggedIn}}" bindtap="refreshRunLogs">拉取云端日志</button>
+      <button class="btn btn-secondary" size="mini" disabled="{{!loggedIn || !selectedDeviceId}}" bindtap="refreshRunLogs">拉取云端日志</button>
     </view>
     <view class="btn-row">
-      <button class="btn btn-ok" size="mini" disabled="{{!loggedIn}}" data-act="start" bindtap="sendRuntimeAction">启动</button>
-      <button class="btn btn-danger" size="mini" disabled="{{!loggedIn}}" data-act="stop" bindtap="sendRuntimeAction">停止</button>
-      <button class="btn btn-indigo" size="mini" disabled="{{!loggedIn}}" data-act="status" bindtap="sendRuntimeAction">状态</button>
-      <button class="btn btn-secondary" size="mini" disabled="{{!loggedIn}}" data-act="repl" bindtap="sendRuntimeAction">模拟 REPL</button>
+      <button class="btn btn-ok" size="mini" disabled="{{!loggedIn || !selectedDeviceId}}" data-act="start" bindtap="sendRuntimeAction">启动</button>
+      <button class="btn btn-danger" size="mini" disabled="{{!loggedIn || !selectedDeviceId}}" data-act="stop" bindtap="sendRuntimeAction">停止</button>
+      <button class="btn btn-indigo" size="mini" disabled="{{!loggedIn || !selectedDeviceId}}" data-act="status" bindtap="sendRuntimeAction">状态</button>
+      <button class="btn btn-secondary" size="mini" disabled="{{!loggedIn || !selectedDeviceId}}" data-act="repl" bindtap="sendRuntimeAction">模拟 REPL</button>
     </view>
     <scroll-view scroll-y class="log-panel">
       <view wx:if="{{logs.length === 0}}" class="log-empty">点击上方按钮开始 BLE 中继演示，实时 CRC32 / ACK / SHA-256 帧日志将显示在此...</view>
