@@ -11,6 +11,18 @@
 
 ---
 
+## 工作台界面预览
+
+**1. 需求问卷 → Vue Flow 可视化流程图 → SHA-256 锁定门禁 & Mermaid 实时渲染**
+
+![需求问卷与可视化流程图门禁](docs/images/workbench-flowchart-gate.png)
+
+**2. MicroPython 代码生成 → AST 沙箱 & AI 评审（100/100）→ 6 件套不可变发布包 & CRC32 断点续传下发**
+
+![代码生成、AST/AI安全评审与模拟下发闭环](docs/images/workbench-code-review-deploy.png)
+
+---
+
 ## 核心特性
 
 - **双门禁工程闭环（防需求漂移 & 防未审代码下发）**
